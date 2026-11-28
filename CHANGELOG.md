@@ -1,3 +1,10 @@
+# Changelog - v0.0.6
+
+## Bug fixes
+
+- When a note is renamed, the plugin retries temporary file access failures up to three times while updating CSV wikilinks. Each retry reads the current CSV contents so it can preserve edits made in the meantime.
+- If the update still fails, the notice identifies the CSV and the previous note path.
+
 # Changelog - v0.0.5
 
 ## Editable embeds

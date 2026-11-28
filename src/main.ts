@@ -9,7 +9,7 @@ import {
 	TFile,
 	TFolder,
 } from "obsidian";
-import { linkRename, rewriteCsvLinks } from "./ui/renameLinks.ts";
+import { linkRename, retryRenameAccess, rewriteCsvLinks } from "./ui/renameLinks.ts";
 import { detectDelimiter } from "./parser/detect.ts";
 import { CsvView, CSV_VIEW_TYPE } from "./ui/view.ts";
 import { SuperCsvSettingTab } from "./settings.ts";
@@ -187,12 +187,18 @@ export default class SuperCsvEditorPlugin extends Plugin {
 								const delimiter = this.settings.delimiter === "auto" ? detectDelimiter(text) : this.settings.delimiter;
 								return rewriteCsvLinks(text, delimiter, value => rename(value, csv.path));
 							};
-							const text = await vault.cachedRead(csv);
-							const lower = text.toLowerCase();
-							if (!lower.includes(oldName) && !lower.includes(quotedName)) continue;
-							if (update(text) !== text) await vault.process(csv, update);
+							let firstRead = true;
+							await retryRenameAccess(async () => {
+								if (vault.getAbstractFileByPath(csv.path) !== csv) return;
+								const read = firstRead ? vault.cachedRead(csv) : vault.read(csv);
+								firstRead = false;
+								const text = await read;
+								const lower = text.toLowerCase();
+								if (!lower.includes(oldName) && !lower.includes(quotedName)) return;
+								if (update(text) !== text) await vault.process(csv, update);
+							}, ms => new Promise(resolve => window.setTimeout(resolve, ms)));
 						} catch (error) {
-							new Notice(`Could not update links in ${csv.path}: ${String(error)}`);
+							new Notice(`Could not update links in ${csv.path} after renaming ${oldPath}. ${String(error)}`);
 						}
 					}
 				});

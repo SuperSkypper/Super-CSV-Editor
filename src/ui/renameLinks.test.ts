@@ -1,6 +1,6 @@
-﻿import assert from "node:assert/strict";
+import assert from "node:assert/strict";
 import { it } from "node:test";
-import { linkRename, rewriteCsvLinks } from "./renameLinks.ts";
+import { linkRename, retryRenameAccess, rewriteCsvLinks } from "./renameLinks.ts";
 
 it("updates only wikilink destinations and retains extensions, aliases and subpaths", () => {
 	const update = linkRename("Projects/Old.md", "Projects/New.md", []);
@@ -28,4 +28,31 @@ it("handles quoted note names and pipe-delimited CSV without matching across fie
 	const source = 'a|b\n1|"[[The ""old""|Alias]]"\n[[The |other]]';
 	assert.equal(rewriteCsvLinks(source, "|", value => rename(value, "log.csv")),
 		'a|b\n1|"[[New|Alias]]"\n[[The |other]]');
+});
+
+it("rechecks current contents after a transient open failure", async () => {
+	let contents = "[[old]]";
+	let attempts = 0;
+	await retryRenameAccess(() => {
+		if (++attempts === 1) return Promise.reject(new Error("UNKNOWN: unknown error, open"));
+		contents = contents.replace("[[old]]", "[[new]]");
+		return Promise.resolve();
+	}, () => {
+		contents += ",external edit";
+		return Promise.resolve();
+	});
+	assert.equal(contents, "[[new]],external edit");
+	assert.equal(attempts, 2);
+});
+
+it("reports persistent and non-transient errors", async () => {
+	for (const [code, expected] of [["EBUSY", 4], ["EACCES", 1]] as const) {
+		let attempts = 0;
+		const error = Object.assign(new Error("open failed"), { code });
+		await assert.rejects(retryRenameAccess(() => {
+			attempts++;
+			return Promise.reject(error);
+		}, () => Promise.resolve()), error);
+		assert.equal(attempts, expected);
+	}
 });

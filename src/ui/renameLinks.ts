@@ -1,4 +1,4 @@
-﻿import { splitWikilinks } from "./wikilinks.ts";
+import { splitWikilinks } from "./wikilinks.ts";
 
 const withoutMd = (path: string): string => path.replace(/\.md$/i, "");
 const basename = (path: string): string => path.slice(path.lastIndexOf("/") + 1);
@@ -76,4 +76,25 @@ export function rewriteCsvLinks(text: string, delimiter: string, rewrite: (value
 		start = end + 1;
 	}
 	return copied ? output + text.slice(copied) : text;
+}
+
+/** Retry a transient failure opening a vault file. Each attempt reads the current contents. */
+export async function retryRenameAccess(
+	attempt: () => Promise<void>,
+	wait: (ms: number) => Promise<void>,
+): Promise<void> {
+	const delays = [300, 1000, 2500];
+	for (let i = 0; ; i++) {
+		try {
+			await attempt();
+			return;
+		} catch (error) {
+			const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "";
+			const temporary = /^(?:EBUSY|EAGAIN|ETIMEDOUT|UNKNOWN)$/i.test(code) ||
+				/\b(?:EBUSY|EAGAIN|ETIMEDOUT|UNKNOWN):/i.test(String(error));
+			const delay = delays[i];
+			if (!temporary || delay === undefined) throw error;
+			await wait(delay);
+		}
+	}
 }
