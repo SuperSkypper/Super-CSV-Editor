@@ -512,16 +512,12 @@ body.super-csv-editor-col-dragging {
 	max-height: 360px;
 }
 
-/*
- * The table takes its columns' natural width (they carry explicit px widths),
- * so the wrapper — and therefore the embed box — stops at the last column. The
- * `max-width` keeps a grid wider than the note scrolling instead of overflowing
- * it, and the wrapper must stay a plain block: `width: 100%` on the table inside
- * a `max-content` parent feeds the percentage back into its own sizing.
- */
-.super-csv-editor-embed .super-csv-editor-grid {
-	width: max-content;
-	max-width: 100%;
+/* A definite width activates fixed table layout. The explicit col widths
+ * then determine the table's minimum width, and the scroll box handles
+ * overflow on narrow screens. Keep the auto-fit measurement probe intrinsic. */
+.super-csv-editor-embed .super-csv-editor-grid-wrap > .super-csv-editor-grid {
+	width: 1px;
+	max-width: none;
 }
 
 /*

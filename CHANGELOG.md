@@ -1,3 +1,9 @@
+# Changelog - v0.0.7
+
+## Bug fixes
+
+- Auto-fit in CSV embeds now respects the maximum column width, even when a cell contains long text. Wide tables scroll horizontally in narrow panes.
+
 # Changelog - v0.0.6
 
 ## Bug fixes
