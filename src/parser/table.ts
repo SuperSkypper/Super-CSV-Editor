@@ -4,6 +4,7 @@ import { columnCount, type CsvTable } from "./csv.ts";
 export function clone(table: CsvTable): CsvTable {
 	return {
 		headers: [...table.headers],
+		...(table.fileRows && { fileRows: [...table.fileRows] }),
 		rows: table.rows.map((row) => [...row]),
 		raggedRows: [...table.raggedRows],
 		eol: table.eol,
@@ -67,7 +68,14 @@ export function setCell(
 	colIndex: number,
 	value: string,
 ): CsvTable {
-	const next = setCellInPlace(clone(table), rowIndex, colIndex, value);
+	const row = table.rows[rowIndex];
+	if (!row) return table;
+	const next = { ...table, rows: table.rows.slice() };
+	next.rows[rowIndex] = row.slice();
+	if (table.rowWidths && colIndex + 1 > (table.rowWidths[rowIndex] ?? 0)) {
+		next.rowWidths = table.rowWidths.slice();
+	}
+	setCellInPlace(next, rowIndex, colIndex, value);
 	// A pad cell turning into real data un-raggeds the row.
 	return reindexRagged(next, next.headers.length);
 }
@@ -76,6 +84,11 @@ export function insertRow(table: CsvTable, at: number): CsvTable {
 	const next = clone(table);
 	const index = Math.min(Math.max(at, 0), next.rows.length);
 	next.rows.splice(index, 0, blankRow(columnCount(table)));
+	if (next.fileRows) {
+		const atFile = next.fileRows[index] ?? next.fileRows.length;
+		next.fileRows = next.fileRows.map(row => row >= atFile ? row + 1 : row);
+		next.fileRows.splice(index, 0, atFile);
+	}
 	// A row the user added has no origin, so it is written at full width; the
 	// rows below it keep their own widths and shift down with it.
 	next.rowWidths = spliceWidths(next.rowWidths, index, columnCount(table));
@@ -111,6 +124,10 @@ export function deleteRows(table: CsvTable, indices: number[]): CsvTable {
 	const doomed = new Set(indices.filter((i) => i >= 0 && i < next.rows.length));
 	if (doomed.size === 0) return next;
 	const keep = (i: number): boolean => !doomed.has(i);
+	if (next.fileRows) {
+		const removed = new Set([...doomed].map(i => next.fileRows![i]!));
+		next.fileRows = next.fileRows.filter((_, i) => keep(i)).map(i => i - countBefore(removed, i));
+	}
 	next.rows = next.rows.filter((_, i) => keep(i));
 	// Widths travel with their row, so the survivors shift down by however many
 	// doomed rows came before them.
@@ -242,20 +259,10 @@ export function renameColumn(
 
 export type SortDirection = "asc" | "desc";
 
-/**
- * Sorts the data rows by one column, leaving the header untouched.
- *
- * Values that look like numbers compare numerically — the way a person reads
- * a column of durations or counts — and everything else compares as text.
- * Empty cells sink to the end either way, so a partially filled column still
- * groups its real values together.
- */
-export function sortRows(table: CsvTable, col: number, direction: SortDirection): CsvTable {
-	const next = clone(table);
-	if (col < 0 || col >= next.headers.length) return next;
-
+function rowComparator(col: number, direction: SortDirection) {
 	const sign = direction === "asc" ? 1 : -1;
-	const compare = (a: string[], b: string[]): number => {
+	const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+	return (a: string[], b: string[]): number => {
 		const av = a[col] ?? "";
 		const bv = b[col] ?? "";
 		// Empty always sinks to the bottom, regardless of direction.
@@ -268,28 +275,29 @@ export function sortRows(table: CsvTable, col: number, direction: SortDirection)
 		if (!Number.isNaN(an) && !Number.isNaN(bn) && av.trim() !== "" && bv.trim() !== "") {
 			return (an - bn) * sign;
 		}
-		return av.localeCompare(bv, undefined, { numeric: true, sensitivity: "base" }) * sign;
+		return collator.compare(av, bv) * sign;
 	};
+}
 
-	// Each row travels with its own metadata. Sorting the pairs instead of the
-	// bare rows keeps a padded row at its original width, and a blank line
-	// blank — otherwise the per-row bookkeeping would describe the wrong rows
-	// and the next save would rewrite lines the sort did not touch.
-	const paired = table.rows.map((row, index) => ({
-		row,
-		width: table.rowWidths?.[index],
-		blank: table.blankRows?.includes(index) ?? false,
-	}));
-	paired.sort((a, b) => compare(a.row, b.row) || 0);
+/** Reorder rows and their serialization metadata together. */
+export function reorderRows(table: CsvTable, order: number[]): CsvTable {
+	const blanks = new Set(table.blankRows);
+	return reindexRagged({
+		...table,
+		rows: order.map(i => table.rows[i]!),
+		rowWidths: table.rowWidths && order.map(i => table.rowWidths![i]!),
+		blankRows: table.blankRows && order.flatMap((i, pos) => blanks.has(i) ? [pos] : []),
+		...(table.fileRows && { fileRows: order.map(i => table.fileRows![i]!) }),
+	}, table.headers.length);
+}
 
-	next.rows = paired.map(({ row }) => row);
-	if (table.rowWidths) next.rowWidths = paired.map(({ width }) => width ?? 0);
-	if (table.blankRows) {
-		next.blankRows = paired
-			.map((entry, index) => (entry.blank ? index : -1))
-			.filter((index) => index >= 0);
-	}
-	// The sorted order changed every row's index, so the ragged flags have to be
-	// derived again or they would point at whatever row landed in the old slot.
-	return reindexRagged(next, next.headers.length);
+export function sortedRowIndexes(table: CsvTable, col: number, direction: SortDirection): number[] {
+	const compare = rowComparator(col, direction);
+	return table.rows.map((_, i) => i).sort((a, b) =>
+		compare(table.rows[a]!, table.rows[b]!) || (table.fileRows?.[a] ?? a) - (table.fileRows?.[b] ?? b));
+}
+
+export function sortRows(table: CsvTable, col: number, direction: SortDirection): CsvTable {
+	if (col < 0 || col >= table.headers.length) return clone(table);
+	return reorderRows(table, sortedRowIndexes(table, col, direction));
 }

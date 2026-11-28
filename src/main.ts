@@ -1,3 +1,4 @@
+import { invalidateEmbedFile } from "./ui/embedDocument.ts";
 import {
 	FileView,
 	Notice,
@@ -5,9 +6,11 @@ import {
 	type App,
 	type EventRef,
 	type TAbstractFile,
-	type TFile,
+	TFile,
 	TFolder,
 } from "obsidian";
+import { linkRename, rewriteCsvLinks } from "./ui/renameLinks.ts";
+import { detectDelimiter } from "./parser/detect.ts";
 import { CsvView, CSV_VIEW_TYPE } from "./ui/view.ts";
 import { SuperCsvSettingTab } from "./settings.ts";
 import { isCsvPath, CSV_EXTENSION } from "./ui/guard.ts";
@@ -91,6 +94,7 @@ interface RecentFilesOptions {
 
 export default class SuperCsvEditorPlugin extends Plugin {
 	settings!: SuperCsvSettings;
+	private renameQueue = Promise.resolve();
 	private pending = new Map<string, number>();
 	private repaintLinksTimer: number | null = null;
 
@@ -162,7 +166,37 @@ export default class SuperCsvEditorPlugin extends Plugin {
 		};
 		if (typeof vaultEvents.on === "function") {
 			// A rename can leave the grid showing an old target; redraw from data.
-			this.registerEvent(vaultEvents.on("rename", repaintLinks));
+			this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
+				repaintLinks();
+				if (!(file instanceof TFile) || file.extension.toLowerCase() !== "md" || !/\.md$/i.test(oldPath)) return;
+				const { vault } = this.app;
+				const rename = linkRename(oldPath, file.path,
+					vault.getMarkdownFiles().filter(note => note !== file).map(note => note.path));
+				for (const host of [...this.views(), ...this.liveEmbeds]) {
+					const source = host.file?.path;
+					if (source) host.renameLinks(value => rename(value, source));
+				}
+				const oldName = oldPath.slice(oldPath.lastIndexOf("/") + 1, -3).toLowerCase();
+				const quotedName = oldName.replace(/"/g, '""');
+				const files = vault.getFiles().filter(csv => isCsvPath(csv.path));
+				this.renameQueue = this.renameQueue.then(async () => {
+					for (const csv of files) {
+						try {
+							const update = (text: string): string => {
+								if (!text.includes("[[")) return text;
+								const delimiter = this.settings.delimiter === "auto" ? detectDelimiter(text) : this.settings.delimiter;
+								return rewriteCsvLinks(text, delimiter, value => rename(value, csv.path));
+							};
+							const text = await vault.cachedRead(csv);
+							const lower = text.toLowerCase();
+							if (!lower.includes(oldName) && !lower.includes(quotedName)) continue;
+							if (update(text) !== text) await vault.process(csv, update);
+						} catch (error) {
+							new Notice(`Could not update links in ${csv.path}: ${String(error)}`);
+						}
+					}
+				});
+			}));
 			// Something outside Obsidian wrote to a CSV we have on screen (an
 			// editor, a script, a sync client). Re-read it so the view and any
 			// embeds of it stay truthful instead of showing stale rows.
@@ -193,6 +227,8 @@ export default class SuperCsvEditorPlugin extends Plugin {
 					// Obsidian splits the linktext on the first "|", so `![[f.csv|5]]`
 					// arrives as the container's `alt`, not as a parameter.
 					rowLimit: parseRowLimit(context.containerEl.getAttr("alt")),
+					filter: subPath,
+					sourcePath: context.sourcePath,
 				});
 			});
 		}
@@ -428,6 +464,7 @@ export default class SuperCsvEditorPlugin extends Plugin {
 	 */
 	private async reloadFileFromDisk(file: TFile): Promise<void> {
 		if (!isCsvPath(file.path)) return;
+		invalidateEmbedFile(file);
 		for (const view of this.views()) {
 			if (view.file?.path === file.path) await view.reloadFromDisk();
 		}

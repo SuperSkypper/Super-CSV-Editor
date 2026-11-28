@@ -169,6 +169,10 @@ export class CsvView extends FileView {
 	}
 
 	/** Updates wikilink resolved/unresolved styling in place without rebuilding the table. */
+	renameLinks(rewrite: (value: string) => string): void {
+		this.grid?.renameLinks(rewrite);
+	}
+
 	refreshLinks(): void {
 		this.grid?.refreshLinks();
 	}

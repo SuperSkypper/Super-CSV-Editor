@@ -57,7 +57,7 @@ function buildBundle() {
  * Opens a page with the grid loaded. `fn` runs in the browser and returns
  * whatever it wants; a page error is thrown rather than silently ignored.
  */
-async function withGrid(fn) {
+async function withGrid(fn, { loadStyles = false } = {}) {
 	// Always rebuild: a stale bundle silently tests yesterday's code.
 	buildBundle();
 	const { chromium } = require(PLAYWRIGHT);
@@ -66,6 +66,7 @@ async function withGrid(fn) {
 	const errors = [];
 	page.on("pageerror", (e) => errors.push(e.message));
 	try {
+		if (loadStyles) await page.addStyleTag({ path: path.join(ROOT, "styles.css") });
 		await page.addScriptTag({ path: BUNDLE });
 		await page.addScriptTag({ content: DOM_SHIM + PAGE_HELPERS });
 		const out = await page.evaluate(fn);
@@ -84,6 +85,7 @@ const PAGE_HELPERS = `
 		const ref = { current: null };
 		const grid = new window.__GRID__.GridController(el, window.__APP__, {
 			onChange() {},
+			getSourcePath() { return "grid.csv"; },
 			getViewData() { return ref.current ? ref.current.getViewData() : ""; },
 		});
 		ref.current = grid;

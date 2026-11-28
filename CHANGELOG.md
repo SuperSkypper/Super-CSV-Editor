@@ -1,3 +1,16 @@
+# Changelog - v0.0.5
+
+## Editable embeds
+
+- Filter rows by text or the containing note's title, hide named columns, and sort the results before applying a row limit.
+- Auto-fit uses the rows shown by the filter. The settings panel and README include the embed syntax and examples.
+- Embeds of the same CSV share parsed data in memory while retaining their own filters and column visibility.
+
+## Grid and link updates
+
+- Large sheets render nearby rows as you scroll continuously.
+- Renaming a Markdown note updates matching wikilinks in CSV files, including links with aliases and headings.
+
 # Changelog - v0.0.4
 
 ## Bug fixes

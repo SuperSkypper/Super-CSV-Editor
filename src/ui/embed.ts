@@ -1,4 +1,6 @@
+import { acquireEmbedFile, releaseEmbedFile } from "./embedDocument.ts";
 import { Component, Notice, type TFile } from "obsidian";
+import { embedQuery, parseEmbedFilter } from "./embedParams.ts";
 import { EDITOR_SELECTOR, GridController, type EmbedLimits } from "./grid.ts";
 import type SuperCsvEditorPlugin from "../main.ts";
 
@@ -41,10 +43,14 @@ export function guardEmbedSelectStart(event: Event): void {
 }
 
 export class CsvEmbedComponent extends Component {
+	private source?: ReturnType<typeof acquireEmbedFile>;
+	private loading?: Promise<void>;
+	private unloaded = false;
 	private grid: GridController | null = null;
 	/** The CSV this embed renders; read by the plugin to match disk changes. */
 	readonly file: TFile;
 	/** Write-back is debounced per component, like the file views' save queue. */
+	private readonly options: ReturnType<typeof parseEmbedFilter>;
 	private saveTimer: number | null = null;
 
 	constructor(
@@ -59,16 +65,30 @@ export class CsvEmbedComponent extends Component {
 	) {
 		super();
 		this.file = file;
+		this.options = parseEmbedFilter(limits.filter);
 	}
 
 	override onload(): void {
 		// The plugin needs to reach this embed when a settings toggle flips,
 		// so it has to know which components are alive.
+		this.unloaded = false;
 		this.plugin.trackEmbed(this);
+		if (this.options.filter.includes("{{title}}") && this.limits.sourcePath) {
+			const note = this.plugin.app.vault.getAbstractFileByPath(this.limits.sourcePath);
+			if (note) {
+				this.registerEvent(this.plugin.app.vault.on("rename", () => {
+					this.limits.sourcePath = note.path;
+					this.grid?.setFilter(embedQuery(this.options.filter, note.path));
+				}));
+			}
+		}
 		void this.loadFile();
 	}
 
 	override onunload(): void {
+		this.unloaded = true;
+		if (this.source) releaseEmbedFile(this.file);
+		this.source = undefined;
 		this.plugin.untrackEmbed(this);
 		// An embed can disappear before the debounce fires; write what is
 		// pending so an edit made in the embed is never lost on re-render.
@@ -85,9 +105,16 @@ export class CsvEmbedComponent extends Component {
 	 * The embedRegistry contract calls `loadFile` when rendering the embed.
 	 * It mirrors the built-in file-embed fallback, so this method must exist.
 	 */
-	async loadFile(): Promise<void> {
+	loadFile(): Promise<void> {
+		if (this.grid || this.unloaded) return Promise.resolve();
+		return this.loading ??= this.mountGrid().finally(() => { this.loading = undefined; });
+	}
+
+	private async mountGrid(): Promise<void> {
 		try {
-			const text = await this.plugin.app.vault.read(this.file);
+			const source = this.source ??= acquireEmbedFile(this.file);
+			const document = await source.document(this.plugin.settings.delimiter, () => this.plugin.app.vault.read(this.file));
+			if (this.source !== source || this.unloaded) return;
 			const grid = new GridController(this.containerEl, this.plugin.app, {
 				onChange: () => this.scheduleSave(),
 				getSourcePath: () => this.file.path,
@@ -127,11 +154,15 @@ export class CsvEmbedComponent extends Component {
 			this.registerDomEvent(this.containerEl, "selectstart", guardEmbedSelectStart);
 			grid.mount();
 			grid.loadText(
-				text,
+				document.text,
 				this.plugin.settings.delimiter,
 				this.plugin.settings.embedShowStatusBar,
 				this.limits.rowLimit,
 				this.plugin.settings.embedShowAddButtons,
+				embedQuery(this.options.filter, this.limits.sourcePath),
+				this.options.hiddenColumns,
+				this.options.sort,
+				document,
 			);
 			this.grid = grid;
 		} catch {
@@ -155,6 +186,10 @@ export class CsvEmbedComponent extends Component {
 	}
 
 	/** Updates wikilink resolved/unresolved styling in place without rebuilding the table. */
+	renameLinks(rewrite: (value: string) => string): void {
+		this.grid?.renameLinks(rewrite);
+	}
+
 	refreshLinks(): void {
 		this.grid?.refreshLinks();
 	}
@@ -165,9 +200,9 @@ export class CsvEmbedComponent extends Component {
 	 */
 	async reloadFromDisk(): Promise<boolean> {
 		const grid = this.grid;
-		if (!grid) return false;
-		const text = await this.plugin.app.vault.read(this.file);
-		return grid.reload(text);
+		if (!grid || !this.source) return false;
+		const document = await this.source.document(this.plugin.settings.delimiter, () => this.plugin.app.vault.read(this.file));
+		return this.grid === grid && grid.reload(document.text, document);
 	}
 
 	/**
@@ -206,6 +241,7 @@ export class CsvEmbedComponent extends Component {
 }
 
 export interface EmbedRegistryContext {
+	sourcePath: string;
 	containerEl: HTMLElement;
 }
 

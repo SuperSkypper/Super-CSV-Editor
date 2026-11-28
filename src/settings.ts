@@ -3,6 +3,14 @@ import type SuperCsvEditorPlugin from "./main.ts";
 import type { SuperCsvSettings } from "./main.ts";
 import { MIN_COLUMN_WIDTH } from "./ui/columns.ts";
 
+const embedReference = [
+	{ name: "Row search (search)", desc: "Find rows containing a term in any column. Example: ![[Logs Archive.csv#search=meeting]]" },
+	{ name: "Note title ({{title}})", desc: "Search for the containing note's filename without its extension. Example: ![[Logs Archive.csv#search={{title}}]]" },
+	{ name: "Hidden column (columnhide)", desc: "Hide columns by listing their headers in braces, separated by commas. Example: ![[Logs Archive.csv#search={{title}}&columnhide={TYPE},{PLAT},{PROJECT & MEDIA},{NOTE}]]" },
+	{ name: "Sort order (sort)", desc: "Sort matching rows before applying the row limit. Use sort=AZ{TITLE} for ascending order or sort=ZA{START} for descending order." },
+	{ name: "Row limit (|N)", desc: "Show the first N matching rows. Example: ![[Logs Archive.csv#search={{title}}&columnhide=TYPE|5]]" },
+];
+
 export class SuperCsvSettingTab extends PluginSettingTab {
 	constructor(private plugin: SuperCsvEditorPlugin) {
 		super(plugin.app, plugin);
@@ -111,6 +119,11 @@ export class SuperCsvSettingTab extends PluginSettingTab {
 						},
 					},
 				],
+			},
+			{
+				type: "group",
+				heading: "Embed parameters",
+				items: embedReference,
 			},
 			{
 				type: "group",
@@ -342,6 +355,11 @@ export class SuperCsvSettingTab extends PluginSettingTab {
 						this.plugin.applyEmbedSettings();
 					}),
 			);
+
+		new Setting(containerEl).setName("Embed parameters").setHeading();
+		for (const { name, desc } of embedReference) {
+			new Setting(containerEl).setName(name).setDesc(desc);
+		}
 
 		new Setting(containerEl).setName("Saving").setHeading();
 

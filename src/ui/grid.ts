@@ -1,3 +1,6 @@
+import type { EmbedDocument } from "./embedDocument.ts";
+import { rewriteCsvLinks } from "./renameLinks.ts";
+import { VirtualRows } from "./virtualRows.ts";
 import {
 	Modal,
 	Notice,
@@ -26,6 +29,8 @@ import {
 	setCellInPlace,
 	reindexRagged,
 	sortRows,
+	sortedRowIndexes,
+	reorderRows,
 } from "../parser/table.ts";
 import {
 	clampFocus,
@@ -60,6 +65,7 @@ import {
 import { isCsvPath } from "./guard.ts";
 import { LinkSuggestPopover } from "./linkSuggestPopover.ts";
 import { linkResolution } from "./linkResolution.ts";
+import type { EmbedSort } from "./embedParams.ts";
 import { clampVisibleRow, visibleRowCount, type RowLimit } from "./rowLimit.ts";
 import {
 	widestTextsByColumn,
@@ -128,6 +134,8 @@ const CELL_BORDER_SLACK_PX = 2;
 /** How many undo steps are kept. */
 const UNDO_LIMIT = 50;
 
+const VIRTUAL_ROW_THRESHOLD = 1000;
+
 /**
  * Width of the row-number gutter on the left.
  *
@@ -168,6 +176,8 @@ export interface GridOptions {
 	 */
 	export interface EmbedLimits {
 	rowLimit: RowLimit;
+	filter?: string;
+	sourcePath?: string;
 }
 
 /**
@@ -257,7 +267,8 @@ export class GridController implements CsvSource {
 	private refreshPending = false;
 	/** The `[[` autocomplete for the open cell editor, if any. */
 	private suggest: LinkSuggestPopover | null = null;
-	private rowEls: HTMLElement[] = [];
+	private rowEls = new Map<number, HTMLElement>();
+	private virtualRows: VirtualRows | null = null;
 	private cellByKey = new Map<string, HTMLElement>();
 	private paintedSelected = new Set<HTMLElement>();
 	private paintedFocused: HTMLElement | null = null;
@@ -278,6 +289,7 @@ export class GridController implements CsvSource {
 	 * The parsed table is never truncated: the limit is presentation only,
 	 * so editing inside a limited embed still writes the whole file.
 	 */
+	private embedSort?: EmbedSort;
 	private rowLimit: RowLimit = null;
 	/** Whether the "+ New row" / "+" strips are drawn. */
 	private showAddButtons = true;
@@ -313,6 +325,9 @@ export class GridController implements CsvSource {
 	 * embed never sets one, so it always draws every row.
 	 */
 	private filterQuery = "";
+	private hiddenHeaders = new Set<string>();
+	private hiddenColumns = new Set<number>();
+	private shownColumns: number[] = [];
 	/** Column index the search filter is scoped to, or null for all columns. */
 	private filterColumn: number | null = null;
 	/** Data rows the active filter hides, recomputed on every render. */
@@ -420,7 +435,9 @@ export class GridController implements CsvSource {
 			window.clearTimeout(this.flashTimer);
 			this.flashTimer = null;
 		}
-		this.rowEls = [];
+		this.virtualRows?.dispose();
+		this.virtualRows = null;
+		this.rowEls.clear();
 		this.cellByKey.clear();
 		this.paintedSelected.clear();
 		this.paintedFocused = null;
@@ -439,11 +456,14 @@ export class GridController implements CsvSource {
 		showStatus = true,
 		rowLimit: RowLimit = null,
 		showAddButtons = true,
+		initialQuery = "",
+		hiddenHeaders: string[] = [],
+		embedSort?: EmbedSort,
+		document?: EmbedDocument,
 	): void {
 		this.original = text;
-		this.delimiter =
-			delimiterSetting === "auto" ? detectDelimiter(text) : delimiterSetting;
-		this.table = parseCsv(text, this.delimiter);
+		this.delimiter = document?.delimiter ?? (delimiterSetting === "auto" ? detectDelimiter(text) : delimiterSetting);
+		this.table = document?.tableFor(embedSort) ?? parseCsv(text, this.delimiter);
 		this.undoStack = [];
 		this.redoStack = [];
 		// Opening a file must not pre-select a cell: a highlight the user never
@@ -454,7 +474,8 @@ export class GridController implements CsvSource {
 		this.selection = null;
 		// The search filter belongs to the file that was open, so a different
 		// file arrives unfiltered (the view also clears its own search box).
-		this.filterQuery = "";
+		this.filterQuery = initialQuery;
+		this.hiddenHeaders = new Set(hiddenHeaders.map(name => name.toLowerCase()));
 		this.filterColumn = null;
 		this.hiddenRows = new Set();
 		// Widths are per-column, so they cannot carry over to a different file.
@@ -464,12 +485,13 @@ export class GridController implements CsvSource {
 		// it is the flag that already says "this is inside a note".
 		this.fillSlack = showStatus;
 		this.rowLimit = rowLimit;
+		this.embedSort = embedSort;
 		this.showAddButtons = showAddButtons;
-		this.render(showStatus);
+		this.render(showStatus, !!document);
 		// Normalise the baseline to what the grid actually serialises, so a
 		// byte-for-byte round-trip mismatch can never leave a freshly opened file
 		// reporting "modified" (and saving on close) without an edit.
-		this.original = this.getViewData();
+		this.original = document?.baseline ?? this.getViewData();
 		this.dirty = false;
 	}
 
@@ -529,6 +551,42 @@ export class GridController implements CsvSource {
 	 * Updates resolved/unresolved styling on rendered wikilinks in place,
 	 * without rebuilding the entire table DOM.
 	 */
+	renameLinks(rewrite: (value: string) => string): void {
+		// Published rows may be shared with other embeds. Copy only rows whose links change.
+		const updateCells = (cells: string[]): string[] => {
+			let updated = cells;
+			for (let col = 0; col < cells.length; col++) {
+				const next = rewrite(cells[col]!);
+				if (next === cells[col]) continue;
+				if (updated === cells) updated = cells.slice();
+				updated[col] = next;
+			}
+			return updated;
+		};
+		const update = (table: CsvTable): CsvTable => {
+			const headers = updateCells(table.headers);
+			let rows = table.rows;
+			for (let i = 0; i < rows.length; i++) {
+				const cells = updateCells(rows[i]!);
+				if (cells === rows[i]) continue;
+				if (rows === table.rows) rows = rows.slice();
+				rows[i] = cells;
+			}
+			return headers === table.headers && rows === table.rows ? table : { ...table, rows, headers };
+		};
+		const next = update(this.table);
+		const changed = next !== this.table;
+		this.table = next;
+		this.undoStack = this.undoStack.map(update);
+		this.redoStack = this.redoStack.map(update);
+		this.original = rewriteCsvLinks(this.original, this.delimiter, rewrite);
+		if (this.editor) {
+			const next = rewrite(this.editor.value);
+			if (next !== this.editor.value) this.editor.value = next;
+		}
+		if (changed) this.renderOrDefer();
+	}
+
 	refreshLinks(): void {
 		const links = this.containerEl.querySelectorAll<HTMLElement>(
 			".super-csv-editor-wikilink",
@@ -550,13 +608,18 @@ export class GridController implements CsvSource {
 		if (this.filterQuery === query && this.filterColumn === column) return;
 		this.filterQuery = query;
 		this.filterColumn = column;
+		if (this.rowLimit !== null || this.visibleRows() > VIRTUAL_ROW_THRESHOLD) {
+			this.renderOrDefer();
+			return;
+		}
 		this.recomputeFilter();
-		for (let row = 0; row < this.rowEls.length; row++) {
-			this.rowEls[row]?.classList.toggle(
+		for (const [row, element] of this.rowEls) {
+			element.classList.toggle(
 				"is-filtered-out",
 				this.hiddenRows.has(row),
 			);
 		}
+		this.refitVisibleColumns();
 		this.paint();
 		this.updateStatus();
 	}
@@ -576,7 +639,7 @@ export class GridController implements CsvSource {
 			this.filterQuery,
 			this.filterColumn,
 		).filter((row) => row < total).length;
-		return { shown, total };
+		return { shown: visibleRowCount(shown, this.rowLimit), total };
 	}
 
 	/**
@@ -591,7 +654,7 @@ export class GridController implements CsvSource {
 	 * (unsaved edits would otherwise be silently discarded), which is the
 	 * caller's cue to leave the view alone.
 	 */
-	reload(text: string): boolean {
+	reload(text: string, document?: EmbedDocument): boolean {
 		// Never rebuild the grid out from under an open cell editor: the render
 		// below destroys the textarea, so reloading mid-typing would silently
 		// discard whatever the user had already entered.
@@ -604,14 +667,15 @@ export class GridController implements CsvSource {
 		// is the common case for the plugin's OWN writes: `vault.modify` fires
 		// the same "modify" event an external editor would, and reparsing there
 		// cleared undo/redo (and re-rendered) after every single save.
-		if (text === this.original) return true;
+		if ((text === this.original || document?.baseline === this.original) && (!document || document.delimiter === this.delimiter)) return true;
 		this.original = text;
-		this.table = parseCsv(text, this.delimiter);
+		this.delimiter = document?.delimiter ?? this.delimiter;
+		this.table = document?.tableFor(this.embedSort) ?? parseCsv(text, this.delimiter);
 		this.undoStack = [];
 		this.redoStack = [];
-this.render(this.showStatus);
+		this.render(this.showStatus, !!document);
 		// Normalise the baseline like loadText, so own writes do not look dirty.
-		this.original = this.getViewData();
+		this.original = document?.baseline ?? this.getViewData();
 		this.dirty = false;
 		return true;
 	}
@@ -633,7 +697,10 @@ this.render(this.showStatus);
 	// ── Serialisation ─────────────────────────────────────────────────────
 
 	getViewData(): string {
-		return stringifyCsv(this.table, this.delimiter);
+		const fileRows = this.table.fileRows;
+		if (!fileRows) return stringifyCsv(this.table, this.delimiter);
+		const order = this.table.rows.map((_, i) => i).sort((a, b) => (fileRows[a] ?? a) - (fileRows[b] ?? b));
+		return stringifyCsv(reorderRows(this.table, order), this.delimiter);
 	}
 
 	/** The parsed table, so the owner can scan it for wikilinks. */
@@ -650,7 +717,8 @@ this.render(this.showStatus);
 	 * clipboard, the context menus, and the tests).
 	 */
 	getSelectedCells(): Focus[] {
-		return selectedCells(this.selection, this.hiddenRows);
+		const cells = selectedCells(this.selection, this.hiddenRows);
+		return this.hiddenColumns.size ? cells.filter(cell => !this.hiddenColumns.has(cell.col)) : cells;
 	}
 
 	isDirty(): boolean {
@@ -680,7 +748,9 @@ this.render(this.showStatus);
 
 	/** How many rows the grid may draw, after the embed row limit. */
 	private visibleRows(): number {
-		return visibleRowCount(this.table.rows.length, this.rowLimit);
+		// With a search, the limit counts matches. Their file indexes can be
+		// anywhere in the CSV, so navigation still spans the full model.
+		return this.filterQuery.trim() ? this.table.rows.length : visibleRowCount(this.table.rows.length, this.rowLimit);
 	}
 
 	/**
@@ -691,9 +761,8 @@ this.render(this.showStatus);
 	private recomputeFilter(): void {
 		const hidden = new Set<number>();
 		if (this.filterQuery.trim() !== "") {
-			const shown = new Set(
-				matchingRowIndexes(this.table, this.filterQuery, this.filterColumn),
-			);
+			const matches = matchingRowIndexes(this.table, this.filterQuery, this.filterColumn);
+			const shown = new Set(this.rowLimit === null ? matches : matches.slice(0, this.rowLimit));
 			const rows = this.visibleRows();
 			for (let row = 0; row < rows; row++) if (!shown.has(row)) hidden.add(row);
 		}
@@ -718,6 +787,7 @@ this.render(this.showStatus);
 		// A null selection has no anchor to extend, so shift/ctrl start fresh.
 		const base = this.selection ?? { anchor: focus, focus, extras: [] };
 		const next = clampFocus(focus, this.size());
+		if (this.hiddenColumns.has(next.col)) next.col = this.shownColumns.find(col => col >= next.col) ?? this.shownColumns[this.shownColumns.length - 1] ?? 0;
 		if (extend) {
 			this.selection = shiftTo(base, next);
 		} else if (additive) {
@@ -736,7 +806,7 @@ this.render(this.showStatus);
 	 */
 	private fullRowSelected(): number | null {
 		const cells = this.getSelectedCells();
-		const cols = columnCount(this.table);
+		const cols = this.shownColumns.length;
 		if (cols === 0 || cells.length !== cols) return null;
 		const row = cells[0]?.row;
 		if (row === undefined) return null;
@@ -766,6 +836,13 @@ this.render(this.showStatus);
 		);
 	}
 
+	private nextCell(from: Focus, direction: Direction): Focus {
+		const position = this.shownColumns.indexOf(from.col);
+		const next = nextFocus({ row: from.row, col: Math.max(0, position) },
+			{ rows: this.visibleRows(), cols: this.shownColumns.length }, direction);
+		return { row: next.row, col: this.shownColumns[next.col] ?? 0 };
+	}
+
 	moveFocus(direction: Direction, extend: boolean): void {
 		// Sliding a whole row/column selection. Shift is left to the normal
 		// extend path so Shift+Arrow still grows the selection.
@@ -785,8 +862,7 @@ this.render(this.showStatus);
 			} else if (direction === "left" || direction === "right") {
 				const col = this.fullColumnSelected();
 				if (col !== null) {
-					const step = direction === "right" ? 1 : -1;
-					const at = Math.max(0, Math.min(columnCount(this.table) - 1, col + step));
+					const at = this.nextCell({ row: this.focus.row, col }, direction).col;
 					if (at !== col) this.selectColumn(at);
 					return;
 				}
@@ -794,13 +870,14 @@ this.render(this.showStatus);
 		}
 		const next = this.skipHidden(
 			this.focus,
-			nextFocus(this.focus, this.size(), direction),
+			this.nextCell(this.focus, direction),
 			direction,
 		);
 		this.setFocus(next, extend, false);
 	}
 
-	private paint(): void {
+	private paint(revealFocus = true): void {
+		if (revealFocus && this.selection) this.virtualRows?.reveal(this.focus.row);
 		const nextSelected = new Set<HTMLElement>();
 		for (const c of this.getSelectedCells()) {
 			const el = this.cellByKey.get(`${c.row}:${c.col}`);
@@ -829,13 +906,15 @@ this.render(this.showStatus);
 		}
 		// Scrolling into view is only meaningful while something is selected;
 		// otherwise a click elsewhere in the note would yank the grid back.
-		nextFocused?.scrollIntoView({ block: "nearest", inline: "nearest" });
+		if (revealFocus) nextFocused?.scrollIntoView({ block: "nearest", inline: "nearest" });
 	}
 
 	// ── Editing ────────────────────────────────────────────────────────────
 
 	private startEdit(row: number, col: number): void {
 		if (this.editor) this.commitEdit();
+		if (this.hiddenRows.has(row) || this.hiddenColumns.has(col)) return;
+		this.virtualRows?.reveal(row);
 		const cell = this.containerEl.querySelector<HTMLElement>(
 			`.super-csv-editor-cell[data-row="${row}"][data-col="${col}"]`,
 		);
@@ -893,11 +972,11 @@ this.render(this.showStatus);
 				event.preventDefault();
 				if (event.ctrlKey || event.metaKey) this.commitEdit();
 				else if (event.shiftKey) this.commitEditDown();
-				else this.commitEdit(nextFocus({ row, col }, this.size(), "down"));
+				else this.commitEdit(this.nextCell({ row, col }, "down"));
 			} else if (event.key === "Tab") {
 				event.preventDefault();
 				this.commitEdit(
-					nextFocus({ row, col }, this.size(), event.shiftKey ? "prev" : "next"),
+					this.nextCell({ row, col }, event.shiftKey ? "prev" : "next"),
 				);
 			}
 		});
@@ -944,7 +1023,7 @@ this.render(this.showStatus);
 		const changed = oldValue !== value;
 		const autoFit = this.host.getColumnWidthLimits?.()?.autoFit ?? true;
 		const oldWidest =
-			changed && autoFit ? widestTextInColumn(this.table, origin.col) : "";
+			changed && autoFit ? widestTextInColumn(this.tableForAutoFit(), origin.col) : "";
 		if (changed) {
 			this.recordUndo();
 			this.table = setCell(this.table, origin.row, origin.col, value);
@@ -964,20 +1043,23 @@ this.render(this.showStatus);
 		const widthChanged =
 			changed &&
 			autoFit &&
-			widestTextInColumn(this.table, origin.col) !== oldWidest;
-		const needsRebuild = this.refreshPending || widthChanged;
+			widestTextInColumn(this.tableForAutoFit(), origin.col) !== oldWidest;
+		const nextFileRow = focusAfter && this.table.fileRows?.[focusAfter.row];
+		const needsRebuild = this.refreshPending || widthChanged || (changed && !!this.embedSort) ||
+			(changed && (this.rowLimit !== null || this.visibleRows() > VIRTUAL_ROW_THRESHOLD) && this.filterQuery.trim() !== "");
 		this.refreshPending = false;
 		if (needsRebuild) {
 			this.render(this.showStatus);
 		} else if (changed && this.filterQuery.trim() !== "") {
 			// Update only the edited row's filter visibility without rebuilding the table.
 			this.recomputeFilter();
-			this.rowEls[origin.row]?.classList.toggle(
+			this.rowEls.get(origin.row)?.classList.toggle(
 				"is-filtered-out",
 				this.hiddenRows.has(origin.row),
 			);
+			this.refitVisibleColumns();
 		}
-		if (focusAfter) this.setFocus(focusAfter);
+		if (focusAfter) this.setFocus(this.restoreRow(focusAfter, nextFileRow));
 		else this.paint();
 	}
 
@@ -1045,19 +1127,9 @@ this.render(this.showStatus);
 
 	/** Snapshots the current table so undo can step back to it. */
 	private recordUndo(): void {
-		this.undoStack.push(this.snapshotTable());
+		this.undoStack.push(this.table);
 		if (this.undoStack.length > UNDO_LIMIT) this.undoStack.shift();
 		this.redoStack = [];
-	}
-
-	/** A deep copy of every field, including the per-row width/blank bookkeeping. */
-	private snapshotTable(): CsvTable {
-		// This used to copy only headers/rows/raggedRows, dropping rowWidths and
-		// blankRows. After an undo the table then had no width bookkeeping, so a
-		// short row was rewritten at full width (extra delimiters) and a blank
-		// line collapsed into ",," — the exact round-trip bug the parser exists
-		// to avoid. Sharing `clone` keeps the two definitions from drifting.
-		return clone(this.table);
 	}
 
 	undo(): void {
@@ -1066,7 +1138,7 @@ this.render(this.showStatus);
 			this.flashStatus("Nothing to undo");
 			return;
 		}
-		this.redoStack.push(this.snapshotTable());
+		this.redoStack.push(this.table);
 		this.table = previous;
 		this.dirty = this.getViewData() !== this.original;
 		this.render(this.showStatus);
@@ -1079,7 +1151,7 @@ this.render(this.showStatus);
 			this.flashStatus("Nothing to redo");
 			return;
 		}
-		this.undoStack.push(this.snapshotTable());
+		this.undoStack.push(this.table);
 		this.table = next;
 		this.dirty = this.getViewData() !== this.original;
 		this.render(this.showStatus);
@@ -1093,8 +1165,9 @@ this.render(this.showStatus);
 		// this.showStatus, not the parameter: mutate() is the re-render path
 		// for every edit, and an embed must not regain its status bar the
 		// first time a cell is edited.
+		const fileRow = focus && this.table.fileRows?.[focus.row];
 		this.render(this.showStatus);
-		if (focus) this.setFocus(focus);
+		if (focus) this.setFocus(this.restoreRow(focus, fileRow));
 		this.host.onChange();
 	}
 
@@ -1105,7 +1178,33 @@ this.render(this.showStatus);
 	 * workspace chrome that makes no sense inside a note. The bar is still
 	 * created when status is needed for `flashStatus`, so warnings appear.
 	 */
-	private render(showStatus: boolean): void {
+	private restoreRow(focus: Focus, fileRow: number | undefined): Focus {
+		if (fileRow === undefined || !this.table.fileRows) return focus;
+		const row = this.table.fileRows.indexOf(fileRow);
+		return row < 0 ? focus : { ...focus, row };
+	}
+
+	private applyEmbedSort(): void {
+		if (!this.embedSort) return;
+		const header = this.embedSort.column.toLowerCase();
+		const col = this.table.headers.findIndex(value => stripInvisible(value).trim().toLowerCase() === header);
+		if (col < 0 && !this.table.fileRows) return;
+		if (this.table.fileRows?.length !== this.table.rows.length) {
+			const previous = this.table.fileRows;
+			this.table = { ...this.table, fileRows: this.table.rows.map((_, i) => previous?.[i] ?? i) };
+		}
+		const ids = this.table.fileRows!;
+		const order = col < 0 ? ids.map((_, i) => i).sort((a, b) => ids[a]! - ids[b]!)
+			: sortedRowIndexes(this.table, col, this.embedSort.direction);
+		if (order.every((row, index) => row === index)) return;
+		const position = order.indexOf(this.focus.row);
+		this.focus = { ...this.focus, row: Math.max(0, position) };
+		if (this.selection) this.selection = { anchor: this.focus, focus: this.focus, extras: [] };
+		this.table = reorderRows(this.table, order);
+	}
+
+	private render(showStatus: boolean, alreadySorted = false): void {
+		if (!alreadySorted) this.applyEmbedSort();
 		const container = this.containerEl;
 		// `render()` throws the whole grid away and builds a new one, so the
 		// scroll box is a NEW element and its scrollLeft starts at 0. Anything
@@ -1143,7 +1242,9 @@ this.render(this.showStatus);
 		this.recomputeFilter();
 		container.empty();
 		container.addClass("super-csv-editor-container");
-		this.rowEls = [];
+		this.virtualRows?.dispose();
+		this.virtualRows = null;
+		this.rowEls.clear();
 		this.cellByKey.clear();
 		this.paintedSelected.clear();
 		this.paintedFocused = null;
@@ -1155,6 +1256,14 @@ this.render(this.showStatus);
 		this.suggest = null;
 
 		const cols = columnCount(this.table);
+		this.hiddenColumns.clear();
+		this.shownColumns = [];
+		for (let col = 0; col < cols; col++) {
+			const header = stripInvisible(this.table.headers[col] ?? "").trim().toLowerCase();
+			if (this.hiddenHeaders.has(header)) this.hiddenColumns.add(col);
+			else this.shownColumns.push(col);
+		}
+		if (this.hiddenColumns.has(this.focus.col)) this.focus.col = this.shownColumns[0] ?? 0;
 		const visible = this.visibleRows();
 
 		// A real <table> keeps every column aligned on its own, which a stack of
@@ -1168,7 +1277,7 @@ this.render(this.showStatus);
 
 		// Widths live on <col>, not on the cells, so every row honours them and
 		// the header cannot drift away from the data below it.
-		this.applyWidths(table, cols);
+		this.applyWidths(table);
 
 		const thead = table.createEl("thead");
 		const headRow = thead.createEl("tr", { cls: "super-csv-editor-row is-header" });
@@ -1181,7 +1290,7 @@ this.render(this.showStatus);
 			cls: "super-csv-editor-cell is-gutter-cell is-header-cell",
 			text: "0",
 		});
-		for (let col = 0; col < cols; col++) {
+		for (const col of this.shownColumns) {
 			const cell = headRow.createEl("th", {
 				cls: "super-csv-editor-cell is-header-cell",
 				attr: { "data-col": String(col) },
@@ -1236,16 +1345,14 @@ this.render(this.showStatus);
 			headRow.createEl("th", { cls: "super-csv-editor-cell is-spacer" });
 		}
 
-		const tbody = table.createEl("tbody");
-		this.wireBody(tbody);
 		const raggedSet = new Set(this.table.raggedRows);
-		for (let row = 0; row < visible; row++) {
+		const drawRow = (tbody: HTMLElement, row: number): void => {
 			const isRagged = raggedSet.has(row);
 			const rowEl = tbody.createEl("tr", {
 				cls: isRagged ? "super-csv-editor-row is-ragged" : "super-csv-editor-row",
 				attr: { "data-row": String(row) },
 			});
-			this.rowEls.push(rowEl);
+			this.rowEls.set(row, rowEl);
 			// A row the search does not match is hidden by CSS, not dropped: the
 			// cells keep their data-row so editing, selection and the clipboard
 			// still address the real file lines underneath.
@@ -1256,9 +1363,9 @@ this.render(this.showStatus);
 			// a row-scoped menu so the number acts as a row handle.
 			rowEl.createEl("td", {
 				cls: "super-csv-editor-cell is-gutter-cell",
-				text: String(row + 1),
+				text: String((this.table.fileRows?.[row] ?? row) + 1),
 			});
-			for (let col = 0; col < cols; col++) {
+			for (const col of this.shownColumns) {
 				const value = this.table.rows[row]?.[col] ?? "";
 				const cell = rowEl.createEl("td", {
 					cls: `super-csv-editor-cell${value === "" ? " is-empty" : ""}`,
@@ -1275,6 +1382,23 @@ this.render(this.showStatus);
 			if (this.fillSlack) {
 				rowEl.createEl("td", { cls: "super-csv-editor-cell is-spacer" });
 			}
+		};
+		if (visible > VIRTUAL_ROW_THRESHOLD) {
+			const rows: number[] = [];
+			for (let row = 0; row < visible; row++) {
+				if (!this.hiddenRows.has(row)) rows.push(row);
+			}
+			this.virtualRows = new VirtualRows(table, scroll, rows,
+				body => this.wireBody(body), drawRow,
+				row => {
+					this.rowEls.delete(row);
+					for (const col of this.shownColumns) this.cellByKey.delete(`${row}:${col}`);
+				},
+				() => this.editorOrigin?.row, () => this.paint(false));
+		} else {
+			const body = table.createEl("tbody");
+			this.wireBody(body);
+			for (let row = 0; row < visible; row++) drawRow(body, row);
 		}
 
 		// "+ New row" sits at the END OF THE TABLE, inside the wrapper and
@@ -1318,7 +1442,7 @@ this.render(this.showStatus);
 		this.statusEl = showStatus
 			? container.createDiv({ cls: "super-csv-editor-status" })
 			: null;
-		this.paint();
+		this.paint(!this.virtualRows);
 		this.updateStatus();
 		// Put the horizontal scroll back where the user had it. Assigned as a
 		// plain property, NOT `scrollTo`: measured in Chromium, `scrollTo` on an
@@ -1477,6 +1601,7 @@ this.render(this.showStatus);
 			this.recordUndo();
 			this.table = setCell(this.table, row, col, next);
 			this.dirty = true;
+			if (this.filterQuery.trim() || this.embedSort) this.render(this.showStatus);
 			this.host.onChange();
 			this.updateStatus();
 		});
@@ -1716,6 +1841,11 @@ this.render(this.showStatus);
 	}
 
 	private sortBy(col: number, direction: "asc" | "desc"): void {
+		if (this.embedSort) {
+			this.embedSort = { column: this.table.headers[col] ?? "", direction };
+			this.renderOrDefer();
+			return;
+		}
 		this.mutate((t) => sortRows(t, col, direction), this.focus);
 		this.flashStatus(`Sorted ${direction === "asc" ? "A\u2192Z" : "Z\u2192A"}`);
 	}
@@ -1752,13 +1882,13 @@ this.render(this.showStatus);
 		// A cleared selection must not put an empty string on the clipboard,
 		// clobbering whatever the user had copied elsewhere.
 		if (cells.length === 0) return;
-		void this.writeClipboard(copyToClipboard(this.table, cells, this.hiddenRows));
+		void this.writeClipboard(copyToClipboard(this.table, cells, this.hiddenRows, this.hiddenColumns));
 	}
 
 	private cutSelection(): void {
 		const cells = this.getSelectedCells();
 		if (cells.length === 0) return;
-		const { copied, table } = cutToClipboard(this.table, cells, this.hiddenRows);
+		const { copied, table } = cutToClipboard(this.table, cells, this.hiddenRows, this.hiddenColumns);
 		void this.writeClipboard(copied);
 		this.recordUndo();
 		this.table = table;
@@ -1914,7 +2044,7 @@ private clearSelection(): void {
 			for (const cell of cells) setCellInPlace(out, cell.row, cell.col, value);
 			this.table = reindexRagged(out, out.headers.length);
 		} else {
-			this.table = pasteGrid(this.table, grid, origin, this.hiddenRows);
+			this.table = pasteGrid(this.table, grid, origin, this.hiddenRows, this.hiddenColumns);
 		}
 		this.dirty = true;
 
@@ -2066,6 +2196,23 @@ private clearSelection(): void {
 
 	// ── Column widths ──────────────────────────────────────────────────────
 
+	/** Size against the full filtered result, including virtual rows outside the viewport. */
+	private tableForAutoFit(): CsvTable {
+		const count = this.visibleRows();
+		if (this.hiddenRows.size === 0 && count === this.table.rows.length) return this.table;
+		const rows: string[][] = [];
+		for (let row = 0; row < count; row++) {
+			if (!this.hiddenRows.has(row)) rows.push(this.table.rows[row]!);
+		}
+		return { headers: this.table.headers, rows, raggedRows: [] };
+	}
+
+	private refitVisibleColumns(): void {
+		if (this.host.getColumnWidthLimits?.()?.autoFit === false) return;
+		const table = this.containerEl.querySelector<HTMLElement>(".super-csv-editor-grid");
+		if (table) this.applyWidths(table);
+	}
+
 	/**
 	 * Auto-fit measures the real rendered width of each column's widest text with
 	 * the DOM instead of estimating it from a character count. An estimate is
@@ -2078,8 +2225,9 @@ private clearSelection(): void {
 	 * table-layout: fixed a probe cell reports the whole available width instead
 	 * of its content, which is what silently clipped long titles.
 	 */
-	private applyWidths(table: HTMLElement, cols: number): void {
-		const group = table.createEl("colgroup");
+	private applyWidths(table: HTMLElement): void {
+		const group = table.querySelector("colgroup") ?? table.createEl("colgroup");
+		group.empty();
 		// The row-number gutter is the FIRST <col>, because its cells are the
 		// first cell of every row. Without a matching <col> every data column
 		// would shift one band left under table-layout: fixed.
@@ -2089,15 +2237,15 @@ private clearSelection(): void {
 		const autoFit = limits?.autoFit ?? true;
 
 		if (!autoFit) {
-			for (let col = 0; col < cols; col++) {
+			for (const col of this.shownColumns) {
 				const manual = this.manualWidths[col];
-				group.createEl("col").style.width = `${clampColumnWidth(
+				group.createEl("col", { attr: { "data-col": String(col) } }).style.width = `${clampColumnWidth(
 					manual ?? DEFAULT_COLUMN_WIDTH,
 					limits,
 				)}px`;
 			}
 		} else {
-			const widest = widestTextsByColumn(this.table);
+			const widest = widestTextsByColumn(this.tableForAutoFit());
 			const host = this.containerEl.createDiv({ cls: "super-csv-editor-measure" });
 			const probeCell = host
 				.createEl("table", { cls: "super-csv-editor-grid" })
@@ -2114,7 +2262,7 @@ private clearSelection(): void {
 				Number.parseFloat(cs.borderLeftWidth) +
 				Number.parseFloat(cs.borderRightWidth);
 
-			for (let col = 0; col < cols; col++) {
+			for (const col of this.shownColumns) {
 				probeCell.setText(widest[col] || " ");
 				range.selectNodeContents(probeCell);
 				const textWidth = range.getBoundingClientRect().width;
@@ -2125,7 +2273,7 @@ private clearSelection(): void {
 				// alternative of a clipped last character.
 				const manual = this.manualWidths[col];
 				const needed = Math.ceil(textWidth) + chrome + CELL_BORDER_SLACK_PX;
-				group.createEl("col").style.width = `${clampColumnWidth(manual ?? needed, limits)}px`;
+				group.createEl("col", { attr: { "data-col": String(col) } }).style.width = `${clampColumnWidth(manual ?? needed, limits)}px`;
 			}
 
 			host.remove();
@@ -2274,15 +2422,9 @@ private clearSelection(): void {
 		}
 	}
 
-	/**
-	 * The `<col>` band for a data column.
-	 *
-	 * The FIRST `<col>` belongs to the row-number gutter, so a data column `n`
-	 * is the (n + 2)th col. Every lookup goes through here, because getting this
-	 * off by one silently resizes the wrong column.
-	 */
+	/** Locate the rendered column by its original CSV index. */
 	private colSelector(col: number): string {
-		return `.super-csv-editor-grid colgroup col:nth-child(${col + 2})`;
+		return `.super-csv-editor-grid colgroup col[data-col="${col}"]`;
 	}
 
 	private setColumnWidth(col: number, width: number): void {
@@ -2451,7 +2593,7 @@ private clearSelection(): void {
 	// ── Keyboard on the grid ───────────────────────────────────────────────
 
 	private onGridKeydown = (event: KeyboardEvent): void => {
-		if (this.editor) return;
+		if (this.editor || (this.hiddenColumns.size && !this.shownColumns.length)) return;
 		if (!this.containerEl.contains(document.activeElement)) return;
 		const target = event.target as HTMLElement | null;
 		if (target?.closest(EDITOR_SELECTOR)) return;
@@ -2530,14 +2672,15 @@ private clearSelection(): void {
 		.toLowerCase();
 	const isBooleanCell =
 		focusedValue === "true" || focusedValue === "false";
-	if (isBooleanCell && (event.key === "Enter" || event.key === " ")) {
+	if (!this.hiddenRows.has(this.focus.row) && isBooleanCell && (event.key === "Enter" || event.key === " ")) {
 		event.preventDefault();
 		const next = focusedValue === "true" ? "false" : "true";
 		this.recordUndo();
 		this.table = setCell(this.table, this.focus.row, this.focus.col, next);
 		this.dirty = true;
 		const cell = this.cellByKey.get(`${this.focus.row}:${this.focus.col}`);
-		if (cell) this.renderCell(cell, next);
+		if (this.filterQuery.trim() || this.embedSort) this.render(this.showStatus);
+		else if (cell) this.renderCell(cell, next);
 		this.host.onChange();
 		this.updateStatus();
 		return;
@@ -2608,6 +2751,7 @@ private clearSelection(): void {
 			const cells = rows[row] ?? [];
 			let best = from;
 			for (let c = from + step; c >= 0 && c < cells.length; c += step) {
+				if (this.hiddenColumns.has(c)) continue;
 				if ((cells[c] ?? "").trim() !== "") best = c;
 				else break;
 			}
@@ -2681,7 +2825,7 @@ private clearSelection(): void {
 		const cells = this.getSelectedCells();
 		if (cells.length === 0) return;
 		this.mutate(
-			(t) => fillSelection(t, cells, direction, this.hiddenRows),
+			(t) => fillSelection(t, cells, direction, this.hiddenRows, this.hiddenColumns),
 			this.focus,
 		);
 	}
@@ -2707,7 +2851,7 @@ private clearSelection(): void {
 				focus: { row: shown[0] ?? 0, col: cols - 1 },
 				extras,
 			};
-			this.focus = { row: shown[0] ?? 0, col: 0 };
+			this.focus = { row: shown[0] ?? 0, col: this.shownColumns[0] ?? 0 };
 			this.paint();
 			return;
 		}
@@ -2716,7 +2860,7 @@ private clearSelection(): void {
 			focus: { row: rows - 1, col: cols - 1 },
 			extras: [],
 		};
-		this.focus = { row: rows - 1, col: cols - 1 };
+		this.focus = { row: rows - 1, col: this.shownColumns[this.shownColumns.length - 1] ?? 0 };
 		this.paint();
 	}
 
@@ -2733,7 +2877,7 @@ private clearSelection(): void {
 	selectRow(row: number, additive = false): void {
 		const cols = columnCount(this.table);
 		if (cols === 0) return;
-		const first = { row, col: 0 };
+		const first = { row, col: this.shownColumns[0] ?? 0 };
 		const last = { row, col: cols - 1 };
 		if (additive && this.selection) {
 			const band = rangeBetween(first, last);

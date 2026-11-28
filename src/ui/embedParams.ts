@@ -11,6 +11,59 @@
  * as `![[log.csv|Season 1]]` must still render every row.
  */
 
+export interface EmbedSort {
+	column: string;
+	direction: "asc" | "desc";
+}
+
+/** Split options before expanding variables so a note title remains literal. */
+export function parseEmbedFilter(subpath = ""): { filter: string; hiddenColumns: string[]; sort?: EmbedSort } {
+	const fragment = subpath.replace(/^#/, "");
+	const hiddenColumns: string[] = [];
+	let filter = "";
+	let sort: EmbedSort | undefined;
+	let key = "search";
+	let start = 0;
+	const consume = (value: string): void => {
+		if (key === "search") filter = value;
+		else if (key === "columnhide" && value.trim()) hiddenColumns.push(value.trim());
+	};
+	const option = /(?:^|&)(search|columnhide|sort)=/gi;
+	const list = /\s*(\{[^{}]*\}(?:\s*,\s*\{[^{}]*\})*)\s*(?=&(?:search|columnhide|sort)=|$)/iy;
+	let match: RegExpExecArray | null;
+	while ((match = option.exec(fragment)) !== null) {
+		consume(fragment.slice(start, match.index));
+		key = match[1]!.toLowerCase();
+		start = option.lastIndex;
+		if (key === "sort") {
+			const order = /^\s*(AZ|ZA)\{([^{}]+)\}\s*(?=&(?:search|columnhide|sort)=|$)/i.exec(fragment.slice(start));
+			if (order && order[2]?.trim()) {
+				sort = { column: order[2].trim(), direction: order[1]!.toUpperCase() === "AZ" ? "asc" : "desc" };
+				start = option.lastIndex += order[0].length;
+			}
+		} else if (key === "columnhide") {
+			list.lastIndex = start;
+			const group = list.exec(fragment);
+			if (group) {
+				for (const header of group[1]!.matchAll(/\{([^{}]*)\}/g)) {
+					consume(header[1]!);
+				}
+				// Skip the entire list, including option-like text inside a header.
+				start = option.lastIndex = list.lastIndex;
+			}
+		}
+	}
+	consume(fragment.slice(start));
+	return sort ? { filter, hiddenColumns, sort } : { filter, hiddenColumns };
+}
+
+/** Expand the containing note's basename in a CSV embed search. */
+export function embedQuery(subpath = "", sourcePath = ""): string {
+	const query = subpath.replace(/^#/, "").trim();
+	const name = sourcePath.split("/").pop()?.replace(/\.[^.]+$/, "");
+	return name ? query.replace(/\{\{title\}\}/g, () => name) : query;
+}
+
 /** How many rows an embed shows, or null for all of them. */
 export type RowLimit = number | null;
 

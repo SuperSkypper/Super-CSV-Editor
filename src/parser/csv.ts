@@ -1,4 +1,6 @@
 export interface CsvTable {
+	/** Original file positions while an editable embed presents a sorted table. */
+	fileRows?: number[];
 	headers: string[];
 	rows: string[][];
 	/** Row indexes (0-based, data rows only) that do not match the header width. */

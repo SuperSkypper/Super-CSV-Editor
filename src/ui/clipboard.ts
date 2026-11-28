@@ -141,6 +141,7 @@ export function fillSelection(
 	cells: Focus[],
 	direction: "down" | "right",
 	hiddenRows?: ReadonlySet<number>,
+	hiddenColumns?: ReadonlySet<number>,
 ): CsvTable {
 	const visibleCells = hiddenRows
 		? cells.filter((cell) => !hiddenRows.has(cell.row))
@@ -158,6 +159,7 @@ export function fillSelection(
 		// carry-over and no writes into hidden rows.
 		const topRow = rows[0]!;
 		for (let col = rect.left; col <= rect.right; col++) {
+			if (hiddenColumns?.has(col)) continue;
 			const source = table.rows[topRow]?.[col] ?? "";
 			for (let i = 1; i < rows.length; i++) {
 				setCellInPlace(out, rows[i]!, col, source);
@@ -168,6 +170,7 @@ export function fillSelection(
 	for (const row of rows) {
 		const source = table.rows[row]?.[rect.left] ?? "";
 		for (let col = rect.left + 1; col <= rect.right; col++) {
+			if (hiddenColumns?.has(col)) continue;
 			setCellInPlace(out, row, col, source);
 		}
 	}
@@ -219,6 +222,7 @@ export function serializeSelectionAsMarkdown(
 	table: CsvTable,
 	cells: Focus[],
 	hiddenRows?: ReadonlySet<number>,
+	hiddenColumns?: ReadonlySet<number>,
 ): string {
 	const rect = boundsOf(cells);
 	if (!rect) return "";
@@ -230,12 +234,13 @@ export function serializeSelectionAsMarkdown(
 		const values: string[] = [];
 		const row = rows[r]!;
 		for (let c = 0; c < colCount; c++) {
+			if (hiddenColumns?.has(rect.left + c)) continue;
 			values.push(table.rows[row]?.[rect.left + c] ?? "");
 		}
 		lines.push(...renderMarkdownRows([values]));
 		// After the first row, insert the delimiter row.
 		if (r === 0) {
-			lines.push(`| ${Array.from({ length: colCount }, () => "---").join(" | ")} |`);
+			lines.push(`| ${Array.from({ length: values.length }, () => "---").join(" | ")} |`);
 		}
 	}
 	return lines.join("\n");
@@ -299,14 +304,16 @@ export function copyToClipboard(
 	table: CsvTable,
 	cells: Focus[],
 	hiddenRows?: ReadonlySet<number>,
+	hiddenColumns?: ReadonlySet<number>,
 ): string {
-	return serializeSelectionAsMarkdown(table, cells, hiddenRows);
+	return serializeSelectionAsMarkdown(table, cells, hiddenRows, hiddenColumns);
 }
 
 export function cutToClipboard(
 	table: CsvTable,
 	cells: Focus[],
 	hiddenRows?: ReadonlySet<number>,
+	hiddenColumns?: ReadonlySet<number>,
 ): { copied: string; table: CsvTable } {
 	// Same format as copy: the two used to disagree (cut produced TSV while copy
 	// produced a Markdown table), so a cut-and-paste into a note lost the table.
@@ -314,7 +321,7 @@ export function cutToClipboard(
 		? cells.filter((cell) => !hiddenRows.has(cell.row))
 		: cells;
 	return {
-		copied: serializeSelectionAsMarkdown(table, visibleCells, hiddenRows),
+		copied: serializeSelectionAsMarkdown(table, visibleCells, hiddenRows, hiddenColumns),
 		table: clearCells(table, visibleCells, hiddenRows),
 	};
 }
@@ -336,6 +343,7 @@ export function pasteGrid(
 	grid: string[][],
 	origin: Focus,
 	hiddenRows?: ReadonlySet<number>,
+	hiddenColumns?: ReadonlySet<number>,
 ): CsvTable {
 	// One clone for the whole paste; `setCell` would copy the table per cell.
 	const out = clone(table);
@@ -343,7 +351,12 @@ export function pasteGrid(
 		0,
 		...grid.map((row) => row?.length ?? 0),
 	);
-	const neededCols = origin.col + width;
+	const targetCols: number[] = [];
+	let neededCols = origin.col;
+	while (targetCols.length < width) {
+		if (!hiddenColumns?.has(neededCols)) targetCols.push(neededCols);
+		neededCols++;
+	}
 
 	// Resolve target row indices first, skipping rows hidden by an active filter.
 	// Once past the existing table, append blank rows as before.
@@ -375,7 +388,7 @@ export function pasteGrid(
 		const targetRow = targetRows[row]!;
 		const values = grid[row];
 		for (let col = 0; col < (values?.length ?? 0); col++) {
-			setCellInPlace(out, targetRow, origin.col + col, values?.[col] ?? "");
+			setCellInPlace(out, targetRow, targetCols[col]!, values?.[col] ?? "");
 		}
 	}
 	return reindexRagged(out, out.headers.length);

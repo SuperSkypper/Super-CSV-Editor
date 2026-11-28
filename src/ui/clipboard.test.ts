@@ -406,3 +406,10 @@ describe("clipboard operations with hiddenRows (active filter)", () => {
 		);
 	});
 });
+it("copies, fills and pastes across a hidden embed column", () => {
+	const hidden = new Set([1]);
+	const cells = [{ row: 0, col: 0 }, { row: 0, col: 2 }];
+	assert.deepEqual(parseMarkdownTable(copyToClipboard(grid, cells, undefined, hidden)), [["1", "3"]]);
+	assert.deepEqual(fillSelection(grid, cells, "right", undefined, hidden).rows[0], ["1", "2", "1"]);
+	assert.deepEqual(pasteGrid(grid, [["X", "Y"]], cells[0]!, undefined, hidden).rows[0], ["X", "2", "Y"]);
+});

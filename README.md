@@ -14,6 +14,7 @@ The goal of **Super CSV Editor** is to make `.csv` files feel as close as possib
 - Opens any `.csv` file in a clean spreadsheet grid with a sticky header row and row-number gutter.
 - Editable inline file title, theme-aware styling, and a links/backlinks panel below the grid.
 - Native `[[wikilinks]]` with `[[` note autocomplete and resolved/unresolved link styling (`Ctrl/Cmd+Click` opens the note), plus clickable URLs and Markdown links.
+- Renaming a Markdown note updates matching wikilinks in open and closed CSV files, including links with aliases and headings.
 - Renders boolean values (`true` / `false`) as interactive checkboxes.
 - Highlights rows whose column count differs from the header as *ragged* without ever truncating data.
 
@@ -38,14 +39,34 @@ The goal of **Super CSV Editor** is to make `.csv` files feel as close as possib
 - Auto-fit column widths with drag-to-resize handles (double-click the handle to reset).
 - Double-click a header to rename the column.
 
-**🖼️ Embeds**
-- `![[file.csv]]` renders the same editable grid inside a note, with optional row limits such as `![[file.csv|5]]`.
-- Optional add-row / add-column strips and status bar toggles inside embeds, so a note can stay clean like a plain table.
+**Editable embeds**
+
+Use `![[file.csv]]` to edit a CSV inside a note. You can show or hide the add-row and add-column controls and the status bar in the plugin settings.
 
 **💾 File fidelity**
 - Detects delimiters per file (`,`, `;`, tab, `|`), with an optional manual override in settings.
 - Preserves line endings (LF or CRLF), blank lines, short/ragged row widths, and missing trailing newlines, so a one-cell edit never turns into a whole-file diff.
 - Quotes fields only when necessary and properly escapes doubled quotes inside a field.
+
+## Embed filters and sorting
+
+To show the five most recent logs for the note containing the embed, paste this embed into the note.
+
+```md
+![[Logs Archive.csv#search={{title}}&columnhide={TYPE},{PLAT},{PROJECT & MEDIA},{NOTE}&sort=ZA{START}|5]]
+```
+
+Use `#` before the first option and `&` between options. Append the row limit at the end.
+
+| Option | Example | Effect |
+| --- | --- | --- |
+| Search text | `search=meeting` | Shows rows containing the text anywhere in a cell, ignoring case. Hidden columns are searchable. |
+| Note title | `search={{title}}` | Uses the containing note's filename without its extension as the search text. |
+| Hidden columns | `columnhide={TYPE},{PROJECT & MEDIA}` | Hides the named headers in this embed. For one column, `columnhide=TYPE` also works. |
+| Sort order | `sort=AZ{TITLE}` or `sort=ZA{START}` | Sorts the result in ascending or descending order. You can sort by a hidden column. |
+| Row limit | Append a vertical bar and a number, as in the example above. | Shows the first N matching rows in the chosen order. |
+
+Editing a visible cell updates its original CSV record. The embed keeps its own display order. You can find these options in **Settings → Super CSV Editor → Embed parameters**.
 
 ## 📦 Installation
 
