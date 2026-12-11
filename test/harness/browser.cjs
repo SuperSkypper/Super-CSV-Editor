@@ -22,7 +22,7 @@ const DOM_SHIM = `
 		if (o.attr) for (const [k, v] of Object.entries(o.attr)) d.setAttribute(k, String(v));
 		if (o.text !== undefined) d.textContent = String(o.text);
 		if (o.type) d.setAttribute("type", String(o.type));
-		if (o.value !== undefined) d.value = o.value;
+		if (o.value !== undefined && tag !== "button") d.value = o.value;
 		this.appendChild(d);
 		return d;
 	};
@@ -35,11 +35,22 @@ const DOM_SHIM = `
 	HTMLElement.prototype.setText = function (t) { this.textContent = t; return this; };
 	HTMLElement.prototype.appendText = function (t) { this.appendChild(document.createTextNode(String(t))); return this; };
 	HTMLElement.prototype.setAttr = function (k, v) { this.setAttribute(k, v); return this; };
+	HTMLElement.prototype.setCssProps = function (props) { for (const [k, v] of Object.entries(props)) this.style.setProperty(k, v); };
 	HTMLElement.prototype.detach = function () { this.remove(); };
 	window.__APP__ = {
-		vault: { async read() { return ""; }, async modify() {}, cachedRead: async () => "", on() { return {}; } },
+		vault: {
+			async read() { return ""; },
+			async modify() {},
+			async process(file, update) {
+				const text = update(await this.read(file));
+				await this.modify(file, text);
+				return text;
+			},
+			cachedRead: async () => "",
+			on() { return {}; },
+		},
 		metadataCache: { getFirstLinkpathDest: () => null, on() { return {}; } },
-		workspace: { getLeavesOfType: () => [], openLinkText() {}, on() { return {}; } },
+		workspace: { getLeavesOfType: () => [], openLinkText() {}, on() { return {}; }, requestSaveLayout() {} },
 		fileManager: { generateMarkdownLink: () => "" },
 	};
 `;
@@ -89,7 +100,7 @@ const PAGE_HELPERS = `
 			getViewData() { return ref.current ? ref.current.getViewData() : ""; },
 		});
 		ref.current = grid;
-		grid.loadText(text, ",", true, null, true);
+		grid.loadText(text, ",", { showAddButtons: true });
 		grid.mount();
 		return { grid, el };
 	};

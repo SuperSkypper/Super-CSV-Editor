@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import {
 	widestTextsByColumn,
 	widestTextInColumn,
+	AutoFitTextCache,
 	resizeWidth,
 	clampColumnWidth,
 	mergeWidths,
@@ -91,6 +92,35 @@ describe("widestTextsByColumn", () => {
 });
 
 describe("widestTextInColumn", () => {
+	it("reuses raw measurements but selects a fresh winner for each row order or edit", () => {
+		const measured: string[] = [];
+		const cache = new AutoFitTextCache(8, (raw) => {
+			measured.push(raw);
+			return raw.slice(1);
+		});
+		const first = ["#ab"];
+		const second = ["#cd"];
+		assert.deepEqual(widestTextsByColumn(tableOf(["Title"], [first, second, first]), cache), ["ab"]);
+		assert.equal(widestTextInColumn(tableOf(["Title"], [second, first]), 0, cache), "cd");
+		assert.equal(widestTextInColumn(tableOf(["Title"], [first]), 0, cache), "ab");
+		first[0] = "#wider";
+		assert.equal(widestTextInColumn(tableOf(["Title"], [second, first]), 0, cache), "wider");
+		assert.deepEqual(measured, ["#ab", "#cd", "#wider"]);
+	});
+
+	it("bounds retained entries and does not retain oversized strings", () => {
+		const measured: string[] = [];
+		const cache = new AutoFitTextCache(2, (raw) => {
+			measured.push(raw.length > 1 ? "large" : raw);
+			return raw;
+		});
+		const large = "x".repeat(10_000);
+		for (const raw of [large, "a", "b", "c", large, "c", "a", "b"]) {
+			assert.equal(widestTextInColumn(tableOf(["Title"], [[raw]]), 0, cache), raw);
+		}
+		assert.deepEqual(measured, ["large", "a", "b", "c", "large", "c"]);
+	});
+
 	it("returns the widest data value and ignores the header", () => {
 		const table = tableOf(["Very Long Title", "PLAT"], [["x", "[[🎮PC]]"], ["xy", ""]]);
 		assert.equal(widestTextInColumn(table, 0), "xy");

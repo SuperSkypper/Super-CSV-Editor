@@ -1,4 +1,6 @@
 import { splitWikilinks } from "./wikilinks.ts";
+import { csvDataText, parseCsv } from "../parser/csv.ts";
+import { VIEW_MARKER } from "../parser/savedViews.ts";
 
 const withoutMd = (path: string): string => path.replace(/\.md$/i, "");
 const basename = (path: string): string => path.slice(path.lastIndexOf("/") + 1);
@@ -48,28 +50,29 @@ export function linkRename(oldFile: string, newFile: string, otherNotes: string[
 /** Rewrite individual CSV fields, retaining the original bytes of every other field. */
 export function rewriteCsvLinks(text: string, delimiter: string, rewrite: (value: string) => string): string {
 	if (!text.includes("[[")) return text;
+	const data = text.includes(VIEW_MARKER) ? csvDataText(text, parseCsv(text, delimiter)) : text;
 	let copied = 0;
 	let output = "";
-	for (let start = 0; start < text.length;) {
-		const quoted = text[start] === '"';
+	for (let start = 0; start < data.length;) {
+		const quoted = data[start] === '"';
 		let end = start;
 		if (quoted) {
 			end++;
-			while (end < text.length) {
-				if (text[end++] !== '"') continue;
-				if (text[end] !== '"') break;
+			while (end < data.length) {
+				if (data[end++] !== '"') continue;
+				if (data[end] !== '"') break;
 				end++;
 			}
 		}
-		while (end < text.length && text[end] !== delimiter && text[end] !== "\r" && text[end] !== "\n") end++;
-		const raw = text.slice(start, end);
+		while (end < data.length && data[end] !== delimiter && data[end] !== "\r" && data[end] !== "\n") end++;
+		const raw = data.slice(start, end);
 		if (raw.includes("[[")) {
 			const value = quoted ? raw.slice(1, -1).replace(/""/g, '"') : raw;
 			const updated = rewrite(value);
 			if (updated !== value) {
 				const encoded = quoted || updated.includes(delimiter) || /["\r\n]/.test(updated)
 					? '"' + updated.replace(/"/g, '""') + '"' : updated;
-				output += text.slice(copied, start) + encoded;
+				output += data.slice(copied, start) + encoded;
 				copied = end;
 			}
 		}

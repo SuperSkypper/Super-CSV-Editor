@@ -210,6 +210,11 @@ function renderMarkdownRows(rows: string[][]): string[] {
 	return lines;
 }
 
+export function serializeMarkdownTable(headers: string[], rows: string[][]): string {
+	const separator = headers.map(() => "---");
+	return renderMarkdownRows([headers, separator, ...rows]).join("\n");
+}
+
 /**
  * Renders the selection as an Obsidian Markdown table.
  *
@@ -228,22 +233,16 @@ export function serializeSelectionAsMarkdown(
 	if (!rect) return "";
 	const rows = visibleRowsInRect(rect, hiddenRows);
 	if (rows.length === 0) return "";
-	const lines: string[] = [];
 	const colCount = rect.right - rect.left + 1;
-	for (let r = 0; r < rows.length; r++) {
+	const [header, ...body] = rows.map(row => {
 		const values: string[] = [];
-		const row = rows[r]!;
 		for (let c = 0; c < colCount; c++) {
 			if (hiddenColumns?.has(rect.left + c)) continue;
 			values.push(table.rows[row]?.[rect.left + c] ?? "");
 		}
-		lines.push(...renderMarkdownRows([values]));
-		// After the first row, insert the delimiter row.
-		if (r === 0) {
-			lines.push(`| ${Array.from({ length: values.length }, () => "---").join(" | ")} |`);
-		}
-	}
-	return lines.join("\n");
+		return values;
+	});
+	return serializeMarkdownTable(header!, body);
 }
 
 /**
@@ -367,6 +366,7 @@ export function pasteGrid(
 			candidate++;
 		}
 		if (candidate >= out.rows.length) {
+			out.fileRows?.push(out.rows.length);
 			out.rows.push(blankRow(columnCount(out)));
 		}
 		targetRows.push(candidate);

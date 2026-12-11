@@ -82,7 +82,7 @@ const check = (name, ok, detail) => {
 			getViewData() { return ref.current ? ref.current.getViewData() : ""; },
 		});
 		ref.current = grid;
-		grid.loadText("NAME,CITY\nalice,Paris\nbob,paris\ncarol,London\n", ",", true, null, true);
+		grid.loadText("NAME,CITY\nalice,Paris\nbob,paris\ncarol,London\n", ",", { showAddButtons: true });
 		grid.mount();
 
 		// The rows the filter hides are still in the DOM; "shown" therefore has

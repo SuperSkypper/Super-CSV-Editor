@@ -413,3 +413,11 @@ it("copies, fills and pastes across a hidden embed column", () => {
 	assert.deepEqual(fillSelection(grid, cells, "right", undefined, hidden).rows[0], ["1", "2", "1"]);
 	assert.deepEqual(pasteGrid(grid, [["X", "Y"]], cells[0]!, undefined, hidden).rows[0], ["X", "2", "Y"]);
 });
+
+it("assigns appended rows their file positions when pasting in a sorted view", () => {
+	const table = { ...grid, rows: grid.rows.slice(0, 2), fileRows: [1, 0] };
+	const pasted = pasteGrid(table, [["X"], ["Y"], ["Z"]], { row: 1, col: 2 });
+	assert.deepEqual(pasted.fileRows, [1, 0, 2, 3]);
+	assert.deepEqual(pasted.rows.map(row => row[2]), ["3", "X", "Y", "Z"]);
+	assert.deepEqual(table.fileRows, [1, 0]);
+});

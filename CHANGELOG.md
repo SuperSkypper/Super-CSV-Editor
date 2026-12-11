@@ -1,3 +1,20 @@
+# Changelog - v0.0.8
+
+## Saved views
+
+- Save multiple views of a CSV with independent filters, sorting, grouping, row limits, and column layouts. Choose Original to see every row in file order.
+- Link to or embed a saved view with `[[file.csv#View]]` or `![[file.csv#View]]`. Saved views are stored in a reserved final CSV record; other CSV readers may display that record.
+
+## Formulas and editing
+
+- Add calculated properties and row buttons with conditional rules. The Finish log template fills an empty end time and calculates the duration.
+- Changes save when you commit an edit or leave the cell.
+
+## Performance
+
+- Auto-fit reuses width calculations while respecting filters, row limits, and maximum widths.
+- Live formulas only recalculate clock-dependent cells on each tick and skip width measurements when the displayed text is unchanged.
+
 # Changelog - v0.0.7
 
 ## Bug fixes

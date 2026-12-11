@@ -39,6 +39,8 @@ describe("round-trip fidelity", () => {
 		["headers only", "A,B\n"],
 		["headers only, no newline", "A,B"],
 		["single column", "A\n1\n2\n"],
+		["quoted empty one-column record", 'A\n""'],
+		["quoted empty one-column header", '""\n1'],
 		["empty file", ""],
 	];
 
@@ -57,6 +59,11 @@ describe("round-trip fidelity", () => {
 });
 
 describe("row width bookkeeping survives edits", () => {
+	it("persists a new one-column row when the header has no trailing newline", () => {
+		const text = stringifyCsv(insertRow(parseCsv("A", ","), 0), ",");
+		assert.equal(text, 'A\n""');
+		assert.deepEqual(parseCsv(text, ",").rows, [[""]]);
+	});
 	it("a short row stays short after an unrelated row is inserted above it", () => {
 		const original = "A,B,C\n1,2\n3,4,5\n";
 		const table = insertRow(parseCsv(original, ","), 0);

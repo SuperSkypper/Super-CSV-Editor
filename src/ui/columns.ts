@@ -45,7 +45,7 @@ export type ManualWidths = Record<number, number>;
  * measuring it costs ~5ms, so a cap would buy nothing and would clip the widest
  * value whenever it happened to sit low in the file.
  */
-export function widestTextsByColumn(table: CsvTable): string[] {
+export function widestTextsByColumn(table: CsvTable, cache?: AutoFitTextCache): string[] {
 	const cols = columnCount(table);
 	if (cols === 0) return [];
 
@@ -56,8 +56,7 @@ export function widestTextsByColumn(table: CsvTable): string[] {
 		// Measure what the cell actually shows: `[[target|alias]]` renders as
 		// just `alias`, and ISO datetimes render reformatted. Width comes from
 		// the DOM later; here we only pick which text to measure.
-		const value = stripInvisible(displayText(raw));
-		const width = cellDisplayWidth(value);
+		const { value, width } = cache?.measure(raw) ?? measureText(raw, displayText);
 		if (width > (bestWidth[col] ?? 0)) {
 			bestWidth[col] = width;
 			widest[col] = value;
@@ -70,14 +69,44 @@ export function widestTextsByColumn(table: CsvTable): string[] {
 	return widest;
 }
 
+type TextMeasurement = { readonly value: string; readonly width: number };
+
+function measureText(raw: string, toDisplay: (raw: string) => string): TextMeasurement {
+	const value = stripInvisible(toDisplay(raw));
+	return { value, width: cellDisplayWidth(value) };
+}
+
+/** Cache only deterministic raw-text work, never row membership or DOM widths. */
+export class AutoFitTextCache {
+	private readonly entries = new Map<string, TextMeasurement>();
+	private readonly maxEntries: number;
+	private readonly toDisplay: (raw: string) => string;
+
+	constructor(maxEntries = 8192, toDisplay = displayText) {
+		this.maxEntries = maxEntries;
+		this.toDisplay = toDisplay;
+	}
+
+	measure(raw: string): TextMeasurement {
+		const cached = this.entries.get(raw);
+		if (cached) return cached;
+		const result = measureText(raw, this.toDisplay);
+		// Keep a stable working set: FIFO eviction makes repeated scans of large
+		// tables miss on every cell. Uncached values still participate in sizing.
+		if (this.entries.size < this.maxEntries && raw.length <= 512 && result.value.length <= 512) {
+			this.entries.set(raw, result);
+		}
+		return result;
+	}
+}
+
 /** Single-column version of `widestTextsByColumn` for incremental edit checks. */
-export function widestTextInColumn(table: CsvTable, col: number): string {
+export function widestTextInColumn(table: CsvTable, col: number, cache?: AutoFitTextCache): string {
 	let widest = "";
 	let bestWidth = 0;
 	const consider = (raw: string): void => {
 		if (!raw) return;
-		const value = stripInvisible(displayText(raw));
-		const width = cellDisplayWidth(value);
+		const { value, width } = cache?.measure(raw) ?? measureText(raw, displayText);
 		if (width > bestWidth) {
 			bestWidth = width;
 			widest = value;

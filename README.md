@@ -6,19 +6,28 @@
 
 An Obsidian plugin that opens `.csv` files as an editable spreadsheet grid instead of raw text.
 
-The goal of **Super CSV Editor** is to make `.csv` files feel as close as possible to Obsidian's native experience — with an editable inline title, `[[wikilinks]]` and autocomplete, a backlinks panel, Bases-style live search, embeds (`![[file.csv]]`), and seamless theme integration.
+The goal of **Super CSV Editor** is to make `.csv` files feel at home in Obsidian with `[[wikilinks]]` and autocomplete, a backlinks panel, Bases-style live search, embeds (`![[file.csv]]`), and theme integration.
 
 ## ✨ Features
 
 **📊 Grid view & Obsidian-native feel**
 - Opens any `.csv` file in a clean spreadsheet grid with a sticky header row and row-number gutter.
-- Editable inline file title, theme-aware styling, and a links/backlinks panel below the grid.
+- File tabs show the full `.csv` name and a table icon. Click the file name in the pane header to rename it. The grid includes a links/backlinks panel.
 - Native `[[wikilinks]]` with `[[` note autocomplete and resolved/unresolved link styling (`Ctrl/Cmd+Click` opens the note), plus clickable URLs and Markdown links.
 - Renaming a Markdown note updates matching wikilinks in open and closed CSV files, including links with aliases and headings.
 - Renders boolean values (`true` / `false`) as interactive checkboxes.
 - Highlights rows whose column count differs from the header as *ragged* without ever truncating data.
 
 **🔍 Search, filter & replace**
+- A CSV opens in its default view, named **View** initially. Use the view picker to add or switch views. In **Configure view**, rename the view, show or hide row numbers, or open the three-dot menu to set the default, duplicate, or delete a view. Each view can filter, sort, and group its rows. Search narrows the active view further.
+- Choose **Original** below **Add view** to edit every row in its CSV file order.
+- The toolbar includes **Sort**, **Group**, **Filter**, **Properties**, **Search**, and **New**. **New** inserts the first data row. **Properties** opens the shared column list for renaming and adding columns.
+- **Properties → Add button** opens a dialog with visual **If/Else** rules and a **Formula** editor for the clicked row. Use `[["COLUMN", value]]` or `if(condition, updates, fallbackUpdates)` to define the full button in one expression. The **Finish log** template fills an empty `END` and calculates `TIME`. If `END` already has a date, it uses that date to calculate `TIME`.
+- Use `column["TITLE"]` or `note["TITLE"]` to read the current row, and `formula["Other formula"]` to reference a calculated property. They support dates and durations, regular expressions, JSON objects and lists, and `link()`. CSV rows supply the properties used by a formula.
+- Use the checkboxes in **Properties** to show or hide columns. Drag the icon next to a column to reorder it in the active view. **Original** shows every column in file order.
+- **Sort** applies each rule in priority order and uses the next rule when values tie. Drag the grip or use its move actions to change the order. **Group** lets you choose one column and the order of its groups.
+- Click the row count to set a limit for the active view, remove it with **Show all**, or copy the visible results as a Markdown table.
+- Saved views travel with the CSV in a reserved final row. Super CSV Editor hides that row in the editor and embeds. Other CSV readers may show the row as an extra record.
 - Bases-style live search (**Ctrl/Cmd+F** or the **Search** toolbar button) filters the sheet down to matching rows.
 - Right-click any column header and choose **Search on this column** to scope filtering and **Replace all** to that column alone.
 
@@ -32,6 +41,7 @@ The goal of **Super CSV Editor** is to make `.csv` files feel as close as possib
 - Copy and cut produce Markdown tables (ready to paste straight into a note); paste accepts both Markdown tables and TSV from Excel or Google Sheets.
 - Fill down (**Ctrl/Cmd+D**) and fill right (**Ctrl/Cmd+R**).
 - All batch operations (copy, cut, paste, clear, fill, delete) respect the active search filter and leave hidden rows untouched.
+- Changes save as soon as you commit an edit or leave the cell.
 - Full undo (**Ctrl/Cmd+Z**) and redo (**Ctrl/Cmd+Y** / **Ctrl/Cmd+Shift+Z**) for cell and structural edits.
 
 **🧱 Rows & columns**
@@ -48,25 +58,11 @@ Use `![[file.csv]]` to edit a CSV inside a note. You can show or hide the add-ro
 - Preserves line endings (LF or CRLF), blank lines, short/ragged row widths, and missing trailing newlines, so a one-cell edit never turns into a whole-file diff.
 - Quotes fields only when necessary and properly escapes doubled quotes inside a field.
 
-## Embed filters and sorting
+## Link to a saved view
 
-To show the five most recent logs for the note containing the embed, paste this embed into the note.
+Use `[[Logs.csv#Daily Notes]]` to open a saved view or `![[Logs.csv#Daily Notes]]` to embed it in a note. The same view settings control which rows and columns appear in both places. Use `#Original` to see the CSV in file order.
 
-```md
-![[Logs Archive.csv#search={{title}}&columnhide={TYPE},{PLAT},{PROJECT & MEDIA},{NOTE}&sort=ZA{START}|5]]
-```
-
-Use `#` before the first option and `&` between options. Append the row limit at the end.
-
-| Option | Example | Effect |
-| --- | --- | --- |
-| Search text | `search=meeting` | Shows rows containing the text anywhere in a cell, ignoring case. Hidden columns are searchable. |
-| Note title | `search={{title}}` | Uses the containing note's filename without its extension as the search text. |
-| Hidden columns | `columnhide={TYPE},{PROJECT & MEDIA}` | Hides the named headers in this embed. For one column, `columnhide=TYPE` also works. |
-| Sort order | `sort=AZ{TITLE}` or `sort=ZA{START}` | Sorts the result in ascending or descending order. You can sort by a hidden column. |
-| Row limit | Append a vertical bar and a number, as in the example above. | Shows the first N matching rows in the chosen order. |
-
-Editing a visible cell updates its original CSV record. The embed keeps its own display order. You can find these options in **Settings → Super CSV Editor → Embed parameters**.
+For a view that changes with the containing note, choose **Any column → Contains** in **Filter** and use `{{title}}` as the value, or use **Links to this note** on a column that contains wikilinks. On a date column, **Is on this note’s date** matches a daily note named YYYY-MM-DD. The filters use the note that contains the embed or the link.
 
 ## 📦 Installation
 

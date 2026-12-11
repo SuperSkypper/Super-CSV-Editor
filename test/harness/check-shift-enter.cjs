@@ -81,7 +81,7 @@ const check = (name, ok, detail) => {
 				getViewData() { return ref.current ? ref.current.getViewData() : ""; },
 			});
 			ref.current = grid;
-			grid.loadText(text, ",", true, null, true);
+			grid.loadText(text, ",", { showAddButtons: true });
 			grid.mount();
 			return { grid, el };
 		};

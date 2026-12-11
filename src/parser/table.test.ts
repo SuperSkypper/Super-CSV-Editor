@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { parseCsv } from "./csv.ts";
+import { parseCsv, stringifyCsv } from "./csv.ts";
 import {
 	deleteColumn,
 	deleteRow,
+	duplicateRow,
 	insertColumn,
 	insertRow,
 	moveColumn,
 	moveRow,
 	renameColumn,
 	setCell,
+	sortColumnType,
+	rowComparator,
 	sortRows,
 } from "./table.ts";
 
@@ -53,6 +56,20 @@ describe("insertRow", () => {
 	it("blank row matches the grid width, not the header width", () => {
 		const t = insertRow(parseCsv("a,b\n1,2,3", ","), 0);
 		assert.deepEqual(t.rows[0], ["", "", ""]);
+	});
+});
+
+describe("duplicateRow", () => {
+	it("preserves the width of a short record and copies an empty line as an empty line", () => {
+		const table = parseCsv("a,b\r\n1\r\n\r\n2,3", ",");
+		const duplicated = duplicateRow(duplicateRow(table, 0), 2);
+		assert.equal(stringifyCsv(duplicated, ","), "a,b\r\n1\r\n1\r\n\r\n\r\n2,3");
+		assert.notEqual(duplicated.rows[0], duplicated.rows[1]);
+	});
+
+	it("inserts after the source record in file order even in a sorted view", () => {
+		const table = { ...parseCsv("name\na\nb\nc\n", ","), fileRows: [1, 2, 0] };
+		assert.deepEqual(duplicateRow(table, 0).fileRows, [1, 2, 3, 0]);
 	});
 });
 
@@ -183,6 +200,13 @@ describe("ragged bookkeeping survives edits", () => {
 });
 
 describe("sortRows", () => {
+	it("honors explicit text, number and date types", () => {
+		const rows = [["2"], ["10"], ["other"]];
+		assert.deepEqual([...rows].sort(rowComparator(0, "asc", rows, "text")).flat(), ["10", "2", "other"]);
+		assert.deepEqual([...rows].sort(rowComparator(0, "desc", rows, "number")).flat(), ["10", "2", "other"]);
+		const dates = [["2026-12-01T15:00:00Z"], ["2026-12-01T13:30:00-03:00"], ["invalid"]];
+		assert.deepEqual([...dates].sort(rowComparator(0, "desc", dates, "date")).flat(), [dates[1]![0], dates[0]![0], "invalid"]);
+	});
 	it("sorts rows ascending by the chosen column", () => {
 		const t = parseCsv("name,age\nCharlie,30\nAlice,25\nBob,22", ",");
 		const out = sortRows(t, 0, "asc");
@@ -205,6 +229,13 @@ describe("sortRows", () => {
 		const t = parseCsv("n\n2\n10\n1\n20", ",");
 		const out = sortRows(t, 0, "asc");
 		assert.deepEqual(out.rows.map((r) => r[0]), ["1", "2", "10", "20"]);
+	});
+
+	it("sorts year-first dates by instant and keeps blanks at the end", () => {
+		const table = parseCsv("Name,Start\nEarlier,2026-05-02T06:00:00+02:00\nBlank,   \nLater,2026/05/02 05:00:00\n", ",");
+		assert.equal(sortColumnType(table.rows, 1), "date");
+		assert.deepEqual(sortRows(table, 1, "desc").rows.map(row => row[0]), ["Later", "Earlier", "Blank"]);
+		assert.equal(sortColumnType([["2026-02-31"], ["2026-05-02"]], 0), "text");
 	});
 
 	it("does not mutate the input table", () => {

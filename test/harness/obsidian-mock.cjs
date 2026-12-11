@@ -293,6 +293,24 @@ class FileView extends Component {
 	// must exist or `super.onPaneMenu` throws.
 	onPaneMenu() {}
 	onRename() {}
+	async onClose() {
+		if (this.file) await this.onUnloadFile(this.file);
+		this.file = null;
+	}
+}
+class EditableFileView extends FileView {
+	async onOpen() {
+		this.titleEl = this.headerEl.createDiv({ cls: "view-header-title" });
+		this.titleEl.contentEditable = "true";
+	}
+
+	onPaneMenu(menu, source) {
+		const file = this.file;
+		if (!file) return;
+		menu.addItem(item => item.setTitle("Rename").onClick(() => this.app.fileManager.promptForFileRename(file)));
+		menu.addItem(item => item.setTitle("Delete file").onClick(() => this.app.fileManager.promptForDeletion(file)));
+		this.app.workspace.trigger("file-menu", menu, file, source, this.leaf);
+	}
 }
 // The real helper paints an <svg>; the mock only needs it not to crash and to
 // leave a mark so the harness can see the icon slot was filled.
@@ -326,6 +344,7 @@ module.exports = {
 	Scope,
 	setIcon,
 	FileView,
+	EditableFileView,
 	TFile,
 	TFolder,
 };

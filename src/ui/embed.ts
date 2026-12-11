@@ -1,7 +1,9 @@
 import { acquireEmbedFile, releaseEmbedFile } from "./embedDocument.ts";
-import { Component, Notice, type TFile } from "obsidian";
-import { embedQuery, parseEmbedFilter } from "./embedParams.ts";
-import { EDITOR_SELECTOR, GridController, type EmbedLimits } from "./grid.ts";
+import { Component, type TFile } from "obsidian";
+import type { CsvTable } from "../parser/csv.ts";
+import { configuredViews, csvViewFragment, findNamedView, ORIGINAL_VIEW_NAME, viewWithSharedColumns } from "../parser/savedViews.ts";
+import type { EmbedDocument } from "./embedDocument.ts";
+import { EDITOR_SELECTOR, GridController } from "./grid.ts";
 import type SuperCsvEditorPlugin from "../main.ts";
 
 /**
@@ -49,23 +51,17 @@ export class CsvEmbedComponent extends Component {
 	private grid: GridController | null = null;
 	/** The CSV this embed renders; read by the plugin to match disk changes. */
 	readonly file: TFile;
-	/** Write-back is debounced per component, like the file views' save queue. */
-	private readonly options: ReturnType<typeof parseEmbedFilter>;
-	private saveTimer: number | null = null;
+	private readonly fragment: string;
 
 	constructor(
 		private containerEl: HTMLElement,
 		private plugin: SuperCsvEditorPlugin,
 		file: TFile,
-		/**
-		 * `![[file.csv|5]]` caps the drawn rows. Obsidian delivers the alias
-		 * on the container's `alt`, so the caller parses it and passes it in.
-		 */
-		private limits: EmbedLimits = { rowLimit: null },
+		private options: { subpath?: string; sourcePath?: string } = {},
 	) {
 		super();
 		this.file = file;
-		this.options = parseEmbedFilter(limits.filter);
+		this.fragment = csvViewFragment(options.subpath);
 	}
 
 	override onload(): void {
@@ -73,12 +69,15 @@ export class CsvEmbedComponent extends Component {
 		// so it has to know which components are alive.
 		this.unloaded = false;
 		this.plugin.trackEmbed(this);
-		if (this.options.filter.includes("{{title}}") && this.limits.sourcePath) {
-			const note = this.plugin.app.vault.getAbstractFileByPath(this.limits.sourcePath);
+		if (this.fragment && this.options.sourcePath) {
+			const note = this.plugin.app.vault.getAbstractFileByPath?.(this.options.sourcePath);
 			if (note) {
-				this.registerEvent(this.plugin.app.vault.on("rename", () => {
-					this.limits.sourcePath = note.path;
-					this.grid?.setFilter(embedQuery(this.options.filter, note.path));
+				this.registerEvent(this.plugin.app.vault.on("rename", file => {
+					if (file !== note) return;
+					this.options.sourcePath = file.path;
+					const grid = this.grid;
+					if (!grid) return;
+					this.syncNamedView(grid);
 				}));
 			}
 		}
@@ -90,13 +89,7 @@ export class CsvEmbedComponent extends Component {
 		if (this.source) releaseEmbedFile(this.file);
 		this.source = undefined;
 		this.plugin.untrackEmbed(this);
-		// An embed can disappear before the debounce fires; write what is
-		// pending so an edit made in the embed is never lost on re-render.
-		if (this.saveTimer !== null) {
-			window.clearTimeout(this.saveTimer);
-			this.saveTimer = null;
-			void this.flush();
-		}
+		void this.flushPendingEdits();
 		this.grid?.dispose();
 		this.grid = null;
 	}
@@ -116,8 +109,9 @@ export class CsvEmbedComponent extends Component {
 			const document = await source.document(this.plugin.settings.delimiter, () => this.plugin.app.vault.read(this.file));
 			if (this.source !== source || this.unloaded) return;
 			const grid = new GridController(this.containerEl, this.plugin.app, {
-				onChange: () => this.scheduleSave(),
+				onChange: () => { void this.plugin.saveView(grid); },
 				getSourcePath: () => this.file.path,
+				getUnavailableMessage: table => this.unavailableView(table),
 				getColumnWidthLimits: () => ({
 					autoFit: this.plugin.settings.autoFitColumns,
 					min: this.plugin.settings.minColumnWidth,
@@ -153,21 +147,43 @@ export class CsvEmbedComponent extends Component {
 			);
 			this.registerDomEvent(this.containerEl, "selectstart", guardEmbedSelectStart);
 			grid.mount();
-			grid.loadText(
-				document.text,
-				this.plugin.settings.delimiter,
-				this.plugin.settings.embedShowStatusBar,
-				this.limits.rowLimit,
-				this.plugin.settings.embedShowAddButtons,
-				embedQuery(this.options.filter, this.limits.sourcePath),
-				this.options.hiddenColumns,
-				this.options.sort,
-				document,
-			);
+			this.loadGrid(grid, document);
 			this.grid = grid;
 		} catch {
 			// A read failure leaves the embed empty; the user can open the file.
 		}
+	}
+
+	private linkedView(table: CsvTable) {
+		if (!this.fragment) return;
+		const views = configuredViews(table.savedViews);
+		const view = findNamedView(views, this.fragment);
+		return view && viewWithSharedColumns(view, views[0]?.sharedVirtualColumns);
+	}
+
+	private unavailableView(table: CsvTable): string | undefined {
+		if (!this.fragment || this.fragment.toLowerCase() === ORIGINAL_VIEW_NAME.toLowerCase() || this.linkedView(table)) return;
+		return "View “" + this.fragment + "” was not found.";
+	}
+
+	private loadGrid(grid: GridController, document: EmbedDocument): void {
+		const selected = this.linkedView(document.table);
+		grid.loadText(document.text, this.plugin.settings.delimiter, {
+			showStatus: this.plugin.settings.embedShowStatusBar,
+			showAddButtons: this.plugin.settings.embedShowAddButtons,
+			document,
+			view: {
+				selected,
+				allFilters: selected && document.table.savedViews?.[0]?.allViewFilters,
+				sourcePath: this.options.sourcePath,
+			},
+		});
+	}
+
+	private syncNamedView(grid: GridController): void {
+		const table = grid.getTable();
+		const selected = this.linkedView(table);
+		grid.setSavedView(selected, selected && table.savedViews?.[0]?.allViewFilters, this.options.sourcePath);
 	}
 
 	/**
@@ -202,41 +218,20 @@ export class CsvEmbedComponent extends Component {
 		const grid = this.grid;
 		if (!grid || !this.source) return false;
 		const document = await this.source.document(this.plugin.settings.delimiter, () => this.plugin.app.vault.read(this.file));
-		return this.grid === grid && grid.reload(document.text, document);
+		if (this.grid !== grid) return false;
+		const wasUnavailable = !!this.unavailableView(grid.getTable());
+		if (!grid.reload(document.text, document)) return false;
+		this.syncNamedView(grid);
+		if (wasUnavailable !== !!this.unavailableView(grid.getTable())) grid.refresh();
+		return true;
 	}
 
-	/**
-	 * The same debounce the file views use. An embed can be rendered many times
-	 * in one note and every copy writes the same file, so one pending save per
-	 * embed is enough; the writes are idempotent because each serialises the
-	 * same table.
-	 */
-	private scheduleSave(): void {
-		if (this.saveTimer !== null) window.clearTimeout(this.saveTimer);
-		this.saveTimer = window.setTimeout(() => {
-			this.saveTimer = null;
-			void this.flush();
-		}, this.plugin.settings.saveDelayMs);
-	}
-
-	private async flush(): Promise<void> {
+	async flushPendingEdits(): Promise<boolean> {
 		const grid = this.grid;
-		if (!grid || !grid.isDirty()) return;
-		const data = grid.getViewData();
-		try {
-			await this.plugin.app.vault.modify(this.file, data);
-		} catch (error) {
-			// Same reason as the file view: a locked or offline file must not
-			// lose the edit silently. The grid stays dirty, so the next edit
-			// schedules another attempt.
-			new Notice(
-				`Could not save ${this.file.name}: ${
-					error instanceof Error ? error.message : String(error)
-				}`,
-			);
-			return;
-		}
-		grid.markSaved(data);
+		if (!grid) return true;
+		grid.commitPendingEdit();
+		await this.plugin.saveView(grid);
+		return !grid.isDirty();
 	}
 }
 

@@ -3,7 +3,9 @@ import { columnCount, type CsvTable } from "./csv.ts";
 /** All edit helpers return a new table; the input is never mutated. */
 export function clone(table: CsvTable): CsvTable {
 	return {
+		...(table.savedViews && { savedViews: table.savedViews }),
 		headers: [...table.headers],
+		...(table.quotedEmptyHeader && { quotedEmptyHeader: true }),
 		...(table.fileRows && { fileRows: [...table.fileRows] }),
 		rows: table.rows.map((row) => [...row]),
 		raggedRows: [...table.raggedRows],
@@ -81,22 +83,30 @@ export function setCell(
 }
 
 export function insertRow(table: CsvTable, at: number): CsvTable {
+	return insertRowRecord(table, Math.min(Math.max(at, 0), table.rows.length));
+}
+
+export function duplicateRow(table: CsvTable, source: number): CsvTable {
+	return table.rows[source] ? insertRowRecord(table, source + 1, source) : table;
+}
+
+function insertRowRecord(table: CsvTable, index: number, source?: number): CsvTable {
 	const next = clone(table);
-	const index = Math.min(Math.max(at, 0), next.rows.length);
-	next.rows.splice(index, 0, blankRow(columnCount(table)));
+	const row = source === undefined ? blankRow(columnCount(table)) : table.rows[source]!.slice();
+	const width = source === undefined ? row.length : table.rowWidths?.[source] ?? row.length;
+	next.rows.splice(index, 0, row);
 	if (next.fileRows) {
-		const atFile = next.fileRows[index] ?? next.fileRows.length;
+		// Sorted views display rows out of file order. Keep the copy after its
+		// source in the file as well as in the grid.
+		const atFile = source === undefined
+			? next.fileRows[index] ?? next.fileRows.length
+			: next.fileRows[source]! + 1;
 		next.fileRows = next.fileRows.map(row => row >= atFile ? row + 1 : row);
 		next.fileRows.splice(index, 0, atFile);
 	}
-	// A row the user added has no origin, so it is written at full width; the
-	// rows below it keep their own widths and shift down with it.
-	next.rowWidths = spliceWidths(next.rowWidths, index, columnCount(table));
-	// The new row is a record of empty fields, not one of the file's blank
-	// lines, so it must be written with delimiters. Only the flags below it
-	// shift down.
+	next.rowWidths = spliceWidths(next.rowWidths, index, width);
 	next.blankRows = shiftBlanks(next.blankRows, index);
-	// Ragged flags depend on the widths just re-keyed, so they are derived last.
+	if (source !== undefined && table.blankRows?.includes(source)) next.blankRows?.push(index);
 	return reindexRagged(next, next.headers.length);
 }
 
@@ -252,26 +262,73 @@ export function renameColumn(
 	name: string,
 ): CsvTable {
 	const next = clone(table);
-	if (index < 0 || index >= next.headers.length) return next;
+	if (index < 0 || index >= columnCount(table)) return next;
+	while (next.headers.length <= index) next.headers.push("");
 	next.headers[index] = name;
+	if (next.headers.length !== table.headers.length) return reindexRagged(next, next.headers.length);
 	return next;
 }
 
 export type SortDirection = "asc" | "desc";
+export type SortColumnType = "date" | "number" | "text";
 
-function rowComparator(col: number, direction: SortDirection) {
+const SORT_DATE = /^(\d{4})([-/])(\d{2})\2(\d{2})(?:[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(Z|[+-]\d{2}:?\d{2})?)?$/;
+
+export function sortDateValue(value: string): number | undefined {
+	const match = SORT_DATE.exec(value);
+	if (!match) return;
+	const [, year, , month, day, time, zone] = match;
+	const date = `${year}-${month}-${day}`;
+	const midnight = Date.parse(`${date}T00:00:00Z`);
+	if (new Date(midnight).getUTCDate() !== Number(day)) return;
+	const timestamp = time ? Date.parse(`${date}T${time}${zone ?? "Z"}`) : midnight;
+	return Number.isFinite(timestamp) ? timestamp : undefined;
+}
+
+export function sortColumnType(rows: readonly string[][], col: number): SortColumnType {
+	let type: SortColumnType | undefined;
+	for (const row of rows) {
+		const value = row[col]?.trim();
+		if (!value) continue;
+		const next = Number.isFinite(Number(value)) ? "number" : sortDateValue(value) === undefined ? "text" : "date";
+		if (next === "text" || (type && next !== type)) return "text";
+		type = next;
+	}
+	return type ?? "text";
+}
+
+export function rowComparator(col: number, direction: SortDirection, rows: readonly string[][], explicitType?: SortColumnType) {
 	const sign = direction === "asc" ? 1 : -1;
-	const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+	const collator = new Intl.Collator(undefined, { numeric: explicitType !== "text", sensitivity: "base" });
+	const dates = (explicitType ?? sortColumnType(rows, col)) === "date" ? new Map<string, number | undefined>() : undefined;
+	const timestamp = (value: string): number | undefined => {
+		const time = dates?.has(value) ? dates.get(value) : sortDateValue(value.trim());
+		dates?.set(value, time);
+		return time;
+	};
 	return (a: string[], b: string[]): number => {
-		const av = a[col] ?? "";
-		const bv = b[col] ?? "";
+		const av = dates ? a[col]?.trim() ?? "" : a[col] ?? "";
+		const bv = dates ? b[col]?.trim() ?? "" : b[col] ?? "";
 		// Empty always sinks to the bottom, regardless of direction.
 		if (av === "" && bv === "") return 0;
 		if (av === "") return 1;
 		if (bv === "") return -1;
+		if (dates) {
+			const left = timestamp(av), right = timestamp(bv);
+			if (left === undefined) return right === undefined ? collator.compare(av, bv) * sign : 1;
+			if (right === undefined) return -1;
+			return (left - right) * sign;
+		}
+		if (explicitType === "text") return collator.compare(av, bv) * sign;
 
 		const an = Number(av);
 		const bn = Number(bv);
+		if (explicitType === "number") {
+			const aNumber = av.trim() !== "" && Number.isFinite(an);
+			const bNumber = bv.trim() !== "" && Number.isFinite(bn);
+			if (aNumber !== bNumber) return aNumber ? -1 : 1;
+			return (aNumber ? an - bn : collator.compare(av, bv)) * sign;
+		}
 		if (!Number.isNaN(an) && !Number.isNaN(bn) && av.trim() !== "" && bv.trim() !== "") {
 			return (an - bn) * sign;
 		}
@@ -292,7 +349,7 @@ export function reorderRows(table: CsvTable, order: number[]): CsvTable {
 }
 
 export function sortedRowIndexes(table: CsvTable, col: number, direction: SortDirection): number[] {
-	const compare = rowComparator(col, direction);
+	const compare = rowComparator(col, direction, table.rows);
 	return table.rows.map((_, i) => i).sort((a, b) =>
 		compare(table.rows[a]!, table.rows[b]!) || (table.fileRows?.[a] ?? a) - (table.fileRows?.[b] ?? b));
 }

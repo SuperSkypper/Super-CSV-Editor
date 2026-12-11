@@ -3,13 +3,10 @@ import type SuperCsvEditorPlugin from "./main.ts";
 import type { SuperCsvSettings } from "./main.ts";
 import { MIN_COLUMN_WIDTH } from "./ui/columns.ts";
 
-const embedReference = [
-	{ name: "Row search (search)", desc: "Find rows containing a term in any column. Example: ![[Logs Archive.csv#search=meeting]]" },
-	{ name: "Note title ({{title}})", desc: "Search for the containing note's filename without its extension. Example: ![[Logs Archive.csv#search={{title}}]]" },
-	{ name: "Hidden column (columnhide)", desc: "Hide columns by listing their headers in braces, separated by commas. Example: ![[Logs Archive.csv#search={{title}}&columnhide={TYPE},{PLAT},{PROJECT & MEDIA},{NOTE}]]" },
-	{ name: "Sort order (sort)", desc: "Sort matching rows before applying the row limit. Use sort=AZ{TITLE} for ascending order or sort=ZA{START} for descending order." },
-	{ name: "Row limit (|N)", desc: "Show the first N matching rows. Example: ![[Logs Archive.csv#search={{title}}&columnhide=TYPE|5]]" },
-];
+const linkedMentionsSetting = {
+	name: "Show linked mentions",
+	desc: "Show notes that link to the CSV below the table.",
+};
 
 export class SuperCsvSettingTab extends PluginSettingTab {
 	constructor(private plugin: SuperCsvEditorPlugin) {
@@ -32,7 +29,11 @@ export class SuperCsvSettingTab extends PluginSettingTab {
 							.setClass("mod-warning")
 							.onClick(async () => {
 								button.setDisabled(true);
-								await this.plugin.restartPlugin();
+								try {
+									await this.plugin.restartPlugin();
+								} finally {
+									button.setDisabled(false);
+								}
 							}),
 					);
 				},
@@ -98,6 +99,20 @@ export class SuperCsvSettingTab extends PluginSettingTab {
 			},
 			{
 				type: "group",
+				heading: "Links",
+				items: [
+					{
+						...linkedMentionsSetting,
+						control: {
+							type: "toggle",
+							key: "showLinkedMentions",
+							defaultValue: true,
+						},
+					},
+				],
+			},
+			{
+				type: "group",
 				heading: "Embeds",
 				items: [
 					{
@@ -116,28 +131,6 @@ export class SuperCsvSettingTab extends PluginSettingTab {
 							type: "toggle",
 							key: "embedShowStatusBar",
 							defaultValue: false,
-						},
-					},
-				],
-			},
-			{
-				type: "group",
-				heading: "Embed parameters",
-				items: embedReference,
-			},
-			{
-				type: "group",
-				heading: "Saving",
-				items: [
-					{
-						name: "Save delay",
-						desc: "How long to wait after the last edit before writing to the vault.",
-						control: {
-							type: "number",
-							key: "saveDelayMs",
-							defaultValue: 400,
-							placeholder: "400",
-							min: 0,
 						},
 					},
 				],
@@ -187,6 +180,13 @@ export class SuperCsvSettingTab extends PluginSettingTab {
 					}
 				}
 				break;
+			case "showLinkedMentions":
+				if (typeof value === "boolean") {
+					this.plugin.settings.showLinkedMentions = value;
+					await this.plugin.saveData(this.plugin.settings);
+					this.plugin.applyLinkedMentionsSetting();
+				}
+				break;
 			case "embedShowAddButtons":
 				if (typeof value === "boolean") {
 					this.plugin.settings.embedShowAddButtons = value;
@@ -199,12 +199,6 @@ export class SuperCsvSettingTab extends PluginSettingTab {
 					this.plugin.settings.embedShowStatusBar = value;
 					await this.plugin.saveData(this.plugin.settings);
 					this.plugin.applyEmbedSettings();
-				}
-				break;
-			case "saveDelayMs":
-				if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
-					this.plugin.settings.saveDelayMs = Math.round(value);
-					await this.plugin.saveData(this.plugin.settings);
 				}
 				break;
 		}
@@ -226,7 +220,11 @@ export class SuperCsvSettingTab extends PluginSettingTab {
 					.setClass("mod-warning")
 					.onClick(async () => {
 						button.setDisabled(true);
-						await this.plugin.restartPlugin();
+						try {
+							await this.plugin.restartPlugin();
+						} finally {
+							button.setDisabled(false);
+						}
 					}),
 			);
 
@@ -326,6 +324,17 @@ export class SuperCsvSettingTab extends PluginSettingTab {
 				});
 			});
 
+		new Setting(containerEl).setName("Links").setHeading();
+
+		new Setting(containerEl)
+			.setName(linkedMentionsSetting.name)
+			.setDesc(linkedMentionsSetting.desc)
+			.addToggle(toggle =>
+				toggle
+					.setValue(this.plugin.settings.showLinkedMentions)
+					.onChange(value => this.setControlValue("showLinkedMentions", value)),
+			);
+
 		new Setting(containerEl).setName("Embeds").setHeading();
 
 		new Setting(containerEl)
@@ -356,27 +365,5 @@ export class SuperCsvSettingTab extends PluginSettingTab {
 					}),
 			);
 
-		new Setting(containerEl).setName("Embed parameters").setHeading();
-		for (const { name, desc } of embedReference) {
-			new Setting(containerEl).setName(name).setDesc(desc);
-		}
-
-		new Setting(containerEl).setName("Saving").setHeading();
-
-		new Setting(containerEl)
-			.setName("Save delay")
-			.setDesc("How long to wait after the last edit before writing to the vault.")
-			.addText((text) =>
-				text
-					.setPlaceholder("400")
-					.setValue(String(this.plugin.settings.saveDelayMs))
-					.onChange(async (value) => {
-						const parsed = Number.parseInt(value, 10);
-						if (Number.isFinite(parsed) && parsed >= 0) {
-							this.plugin.settings.saveDelayMs = parsed;
-							await this.plugin.saveData(this.plugin.settings);
-						}
-					}),
-			);
 	}
 }

@@ -1,3 +1,4 @@
+import type { CsvSource } from "./saveQueue.ts";
 import type { EmbedDocument } from "./embedDocument.ts";
 import { rewriteCsvLinks } from "./renameLinks.ts";
 import { VirtualRows } from "./virtualRows.ts";
@@ -6,20 +7,26 @@ import {
 	Notice,
 	Setting,
 	Menu,
+	setIcon,
 	type App,
 	type TFile,
 } from "obsidian";
 import { detectDelimiter } from "../parser/detect.ts";
 import {
 	columnCount,
+	csvDataText,
 	parseCsv,
 	stringifyCsv,
 	type CsvTable,
 } from "../parser/csv.ts";
+import { displayedViewColumns, orderedViewColumnIndexes, savedViewFilter, viewColumn, viewColumnKey, viewColumnTypes, viewSorts, viewButtonActions, type SavedCsvView, type ViewColumnButton, type ViewColumnReference, type ViewColumnType } from "../parser/savedViews.ts";
+import type { FilterGroup } from "../parser/viewFilters.ts";
+import { columnPresentation } from "./columnPresentation.ts";
 import {
 	clone,
 	deleteColumns,
 	deleteRows,
+	duplicateRow,
 	insertColumn,
 	insertRow,
 	moveColumn,
@@ -29,8 +36,8 @@ import {
 	setCellInPlace,
 	reindexRagged,
 	sortRows,
-	sortedRowIndexes,
 	reorderRows,
+	rowComparator,
 } from "../parser/table.ts";
 import {
 	clampFocus,
@@ -39,7 +46,7 @@ import {
 	type Direction,
 	type Focus,
 } from "./navigation.ts";
-import { matchingRowIndexes } from "./filter.ts";
+import { compileRowFilter, matchingRowIndexes, resolveFilterValue } from "./filter.ts";
 import {
 	clearedSelection,
 	rangeBetween,
@@ -49,7 +56,10 @@ import {
 	isSelected,
 	type Selection,
 } from "./selection.ts";
-import { formatDisplayValue, stripInvisible } from "./format.ts";
+import { cellDisplayWidth, formatDisplayValue, stripInvisible } from "./format.ts";
+import { BUTTON_ICON, FORMULA_ICON, formulaSources, namedFormulaSources, logDurationColumns, type LogDurationColumns } from "./logDuration.ts";
+import { compileRowButton } from "./rowButton.ts";
+import { compileObsidianFormula } from "./obsidianFormula.ts";
 import { splitWikilinks } from "./wikilinks.ts";
 import {
 	canPasteGrid,
@@ -57,6 +67,7 @@ import {
 	isMarkdownTable,
 	parseMarkdownTable,
 	copyToClipboard,
+	serializeMarkdownTable,
 	cutToClipboard,
 	parseClipboardGrid,
 	pasteGrid,
@@ -65,10 +76,10 @@ import {
 import { isCsvPath } from "./guard.ts";
 import { LinkSuggestPopover } from "./linkSuggestPopover.ts";
 import { linkResolution } from "./linkResolution.ts";
-import type { EmbedSort } from "./embedParams.ts";
 import { clampVisibleRow, visibleRowCount, type RowLimit } from "./rowLimit.ts";
 import {
 	widestTextsByColumn,
+	AutoFitTextCache,
 	widestTextInColumn,
 	resizeWidth,
 	clampColumnWidth,
@@ -156,43 +167,22 @@ export interface GridHost {
 	getSourcePath(): string | undefined;
 	/** Opens the search bar scoped to a single column, when the host has one. */
 	onSearchColumn?(col: number): void;
+	onHideColumn?(col: number): void;
+	onSetColumnTitleHidden?(col: number, hidden: boolean): void;
+	onEditButtonColumn?(col: number): void;
+	onDeleteButtonColumn?(col: number): void;
+	onSortColumn?(col: number, direction: "asc" | "desc"): void;
+	allowViewTransforms?(): boolean;
+	getUnavailableMessage?(table: CsvTable): string | undefined;
 	/** Optional min/max column width bounds (in px) from plugin settings. */
 	getColumnWidthLimits?(): Partial<ColumnWidthLimits>;
 }
 
-/** Presentation options an embed can override. The full view uses none. */
-export interface GridOptions {
-	/**
-	 * Whether to draw the "+ New row" and "+" add-column strips. An embed
-	 * defaults them off so the table reads as a table; the context menus
-	 * still insert rows and columns.
-	 */
+interface GridOptions {
+	showStatus?: boolean;
 	showAddButtons?: boolean;
-}
-
-/**
-	 * `![[file.csv|5]]`: the alias Obsidian puts on the embed container, read
-	 * by the caller and already parsed.
-	 */
-	export interface EmbedLimits {
-	rowLimit: RowLimit;
-	filter?: string;
-	sourcePath?: string;
-}
-
-/**
- * A file the grid can be serialised back to. `saveView`/`requestSave` in the
- * plugin only need these three members, so a view and an embed share them.
- */
-export interface CsvSource {
-	readonly file: TFile | null;
-	getViewData(): string;
-	isDirty(): boolean;
-	/**
-	 * Adopts the text just written to disk as the saved baseline. Optional so a
-	 * host that predates the call, or a test double, still satisfies the type.
-	 */
-	markSaved?(savedText: string): void;
+	document?: EmbedDocument;
+	view?: { selected?: SavedCsvView; allFilters?: FilterGroup; sourcePath?: string };
 }
 
 class RenameColumnModal extends Modal {
@@ -259,6 +249,8 @@ export class GridController implements CsvSource {
 	 */
 	private selection: Selection | null = null;
 	private original = "";
+	private savedDiskText = "";
+	private saving = false;
 	/** Cached dirty flag so `updateStatus()` does not re-serialise the whole CSV. */
 	private dirty = false;
 	private editor: HTMLTextAreaElement | null = null;
@@ -274,29 +266,32 @@ export class GridController implements CsvSource {
 	private paintedFocused: HTMLElement | null = null;
 	private statusEl: HTMLElement | null = null;
 	private flashTimer: number | null = null;
+	private calculateLogDuration = false;
+	private durationColumns?: LogDurationColumns;
+	private readonly columnButtons = new Map<number, ViewColumnButton>();
+	private readonly rowButtonActions = new Map<number, ReturnType<typeof compileRowButton>>();
+	private readonly columnFormulas = new Map<number, ReturnType<typeof compileObsidianFormula>>();
+	private columnTypes = new Map<number, ViewColumnType>();
+	private durationTimer: number | null = null;
+	private readonly runningFormulaCells = new Map<HTMLElement, { row: number; col: number }>();
 	/** Whether this grid shows the status bar; false inside an embed. */
 	private showStatus = true;
 	/**
-	 * Whether to add the slack-filler column. The full view needs it (it stops
-	 * the leftover width being shared between the real columns); an embed must
+	 * Whether the host uses a slack-filler column to keep measured widths.
+	 * The last visible column can take the slack itself. An embed must
 	 * NOT have it, because a filler that claims all the space prevents the embed
 	 * from shrink-wrapping around its table. Tied to `showStatus`, which already
 	 * distinguishes the two hosts.
 	 */
 	private fillSlack = true;
-	/**
-	 * How many rows to DRAW, from `![[file.csv|5]]`. Null shows every row.
-	 * The parsed table is never truncated: the limit is presentation only,
-	 * so editing inside a limited embed still writes the whole file.
-	 */
-	private embedSort?: EmbedSort;
-	private rowLimit: RowLimit = null;
 	/** Whether the "+ New row" / "+" strips are drawn. */
-	private showAddButtons = true;
+	private showAddButtons = false;
 	private dragging = false;
 	/** Set when a column-header drag actually moved; cleared on the next mouseup. */
 	private wasColumnDragged = false;
 	private manualWidths: ManualWidths = {};
+	private readonly buttonWidths = new Map<string, number>();
+	private hiddenColumnTitles = new Set<string>();
 	private undoStack: CsvTable[] = [];
 	private redoStack: CsvTable[] = [];
 	private detachKeydown: (() => void) | null = null;
@@ -325,9 +320,13 @@ export class GridController implements CsvSource {
 	 * embed never sets one, so it always draws every row.
 	 */
 	private filterQuery = "";
-	private hiddenHeaders = new Set<string>();
+	private savedView?: SavedCsvView;
+	private rowFilters: FilterGroup[] = [];
+	private viewFilterSourcePath?: string;
 	private hiddenColumns = new Set<number>();
 	private shownColumns: number[] = [];
+	private editableColumns: number[] = [];
+	private displayedColumns: ViewColumnReference[] = [];
 	/** Column index the search filter is scoped to, or null for all columns. */
 	private filterColumn: number | null = null;
 	/** Data rows the active filter hides, recomputed on every render. */
@@ -414,6 +413,7 @@ export class GridController implements CsvSource {
 	}
 
 	dispose(): void {
+		this.stopDurationTimer();
 		this.detachKeydown?.();
 		this.detachKeydown = null;
 		this.detachOutsideClick?.();
@@ -450,20 +450,12 @@ export class GridController implements CsvSource {
 	}
 
 	/** Parses raw file text into the grid and resets history and selection. */
-	loadText(
-		text: string,
-		delimiterSetting: string,
-		showStatus = true,
-		rowLimit: RowLimit = null,
-		showAddButtons = true,
-		initialQuery = "",
-		hiddenHeaders: string[] = [],
-		embedSort?: EmbedSort,
-		document?: EmbedDocument,
-	): void {
-		this.original = text;
+	loadText(text: string, delimiterSetting: string, options: GridOptions = {}): void {
+		const { showStatus = true, showAddButtons = false, document, view } = options;
+		this.savedDiskText = text;
+		this.saving = false;
 		this.delimiter = document?.delimiter ?? (delimiterSetting === "auto" ? detectDelimiter(text) : delimiterSetting);
-		this.table = document?.tableFor(embedSort) ?? parseCsv(text, this.delimiter);
+		this.table = document?.table ?? parseCsv(text, this.delimiter);
 		this.undoStack = [];
 		this.redoStack = [];
 		// Opening a file must not pre-select a cell: a highlight the user never
@@ -474,20 +466,22 @@ export class GridController implements CsvSource {
 		this.selection = null;
 		// The search filter belongs to the file that was open, so a different
 		// file arrives unfiltered (the view also clears its own search box).
-		this.filterQuery = initialQuery;
-		this.hiddenHeaders = new Set(hiddenHeaders.map(name => name.toLowerCase()));
+		this.filterQuery = "";
+		this.calculateLogDuration = view?.selected !== undefined;
+		this.savedView = view?.selected;
+		this.rowFilters = [view?.allFilters, savedViewFilter(view?.selected)].filter(group => group !== undefined);
+		this.viewFilterSourcePath = view?.sourcePath;
 		this.filterColumn = null;
 		this.hiddenRows = new Set();
 		// Widths are per-column, so they cannot carry over to a different file.
 		this.manualWidths = {};
+		this.buttonWidths.clear();
 		this.showStatus = showStatus;
 		// An embed renders no status bar, and by the same token no slack filler:
 		// it is the flag that already says "this is inside a note".
 		this.fillSlack = showStatus;
-		this.rowLimit = rowLimit;
-		this.embedSort = embedSort;
 		this.showAddButtons = showAddButtons;
-		this.render(showStatus, !!document);
+		this.render(showStatus);
 		// Normalise the baseline to what the grid actually serialises, so a
 		// byte-for-byte round-trip mismatch can never leave a freshly opened file
 		// reporting "modified" (and saving on close) without an edit.
@@ -533,13 +527,8 @@ export class GridController implements CsvSource {
 		this.renderOrDefer();
 	}
 
-	setRowLimit(limit: RowLimit): void {
-		if (this.rowLimit === limit) return;
-		this.rowLimit = limit;
-		// The limit can now hide the focused row, e.g. when it shrank.
-		const visible = this.visibleRows();
-		this.focus = { ...this.focus, row: clampVisibleRow(this.focus.row, visible) };
-		this.renderOrDefer();
+	private getRowLimit(): RowLimit {
+		return this.savedView?.limit ?? null;
 	}
 
 	/** Re-renders from the current table, e.g. after settings changed. */
@@ -608,7 +597,7 @@ export class GridController implements CsvSource {
 		if (this.filterQuery === query && this.filterColumn === column) return;
 		this.filterQuery = query;
 		this.filterColumn = column;
-		if (this.rowLimit !== null || this.visibleRows() > VIRTUAL_ROW_THRESHOLD) {
+		if (this.savedView?.group !== undefined || this.containerEl.hasClass("super-csv-editor-embed") || this.getRowLimit() !== null || this.visibleRows() > VIRTUAL_ROW_THRESHOLD) {
 			this.renderOrDefer();
 			return;
 		}
@@ -620,8 +609,40 @@ export class GridController implements CsvSource {
 			);
 		}
 		this.refitVisibleColumns();
+		this.refreshDurationCells();
 		this.paint();
 		this.updateStatus();
+	}
+
+	setSavedView(view?: SavedCsvView, allViewFilters?: FilterGroup, sourcePath?: string): void {
+		this.calculateLogDuration = view !== undefined;
+		const duration = this.calculateLogDuration ? logDurationColumns(this.table.headers) : undefined;
+		const durationChanged = duration?.now !== this.durationColumns?.now || duration?.start !== this.durationColumns?.start || duration?.end !== this.durationColumns?.end;
+		const rowFilters = [allViewFilters, savedViewFilter(view)].filter(group => group !== undefined);
+		if (!view?.hideRowNumbers && !view?.hideEmptyColumns && !view?.hiddenColumns?.length && !view?.hiddenColumnTitles?.length && !view?.columnOrder?.length && !view?.columnFormulas?.length && !view?.columnButtons?.length && !view?.columnTypes?.length && !rowFilters.length && !viewSorts(view).length && view?.group === undefined && view?.limit === undefined && view?.minColumnWidth === undefined && view?.maxColumnWidth === undefined) view = undefined;
+		if (!durationChanged && this.viewFilterSourcePath === sourcePath && JSON.stringify(this.savedView) === JSON.stringify(view) && JSON.stringify(this.rowFilters) === JSON.stringify(rowFilters)) return;
+		this.savedView = view;
+		this.rowFilters = rowFilters;
+		this.viewFilterSourcePath = sourcePath;
+		this.focus = { ...this.focus, row: clampVisibleRow(this.focus.row, this.visibleRows()) };
+		this.selection = null;
+		this.renderOrDefer();
+	}
+
+	private isFiltered(): boolean {
+		return this.rowFilters.length > 0 || this.filterQuery.trim() !== "";
+	}
+
+	private matchingRows(): number[] {
+		const rows = matchingRowIndexes(this.table, this.filterQuery, this.filterColumn);
+		if (!this.rowFilters.length) return rows;
+		const sourcePath = this.viewFilterSourcePath;
+		const context = sourcePath ? {
+			sourcePath,
+			resolveLink: (target: string) => this.app.metadataCache.getFirstLinkpathDest(target, this.file?.path ?? "")?.path,
+		} : undefined;
+		const tests = this.rowFilters.map(group => compileRowFilter(this.table.headers, group, context));
+		return rows.filter(row => tests.every(test => test(this.table.rows[row]!)));
 	}
 
 	/**
@@ -633,13 +654,9 @@ export class GridController implements CsvSource {
 	 */
 	filterCounts(): { shown: number; total: number } {
 		const total = this.visibleRows();
-		if (this.filterQuery.trim() === "") return { shown: total, total };
-		const shown = matchingRowIndexes(
-			this.table,
-			this.filterQuery,
-			this.filterColumn,
-		).filter((row) => row < total).length;
-		return { shown: visibleRowCount(shown, this.rowLimit), total };
+		if (!this.isFiltered()) return { shown: total, total };
+		const shown = this.matchingRows().length;
+		return { shown: visibleRowCount(shown, this.getRowLimit()), total };
 	}
 
 	/**
@@ -660,30 +677,41 @@ export class GridController implements CsvSource {
 		// discard whatever the user had already entered.
 		if (this.editor) return false;
 		// The grid holds edits the file does not have yet. Overwriting them
-		// with the on-disk text would lose work, so a dirty grid is left alone
-		// and the save queue will write its version over the external change.
-		if (this.isDirty()) return false;
+		// with the on-disk text would lose work, so a dirty grid is left alone.
+		if (this.saving || this.isDirty()) return false;
+		this.savedDiskText = text;
 		// Nothing to do when the on-disk bytes already match our baseline. This
 		// is the common case for the plugin's OWN writes: `vault.modify` fires
 		// the same "modify" event an external editor would, and reparsing there
 		// cleared undo/redo (and re-rendered) after every single save.
 		if ((text === this.original || document?.baseline === this.original) && (!document || document.delimiter === this.delimiter)) return true;
+		const delimiter = document?.delimiter ?? this.delimiter;
+		const table = document?.table ?? parseCsv(text, delimiter);
+		const baseline = document?.baseline ?? stringifyCsv(table, delimiter);
+		if (delimiter === this.delimiter && csvDataText(baseline, table) === csvDataText(this.original, this.table)) {
+			this.table = { ...this.table, savedViews: table.savedViews };
+			this.original = baseline;
+			return true;
+		}
 		this.original = text;
-		this.delimiter = document?.delimiter ?? this.delimiter;
-		this.table = document?.tableFor(this.embedSort) ?? parseCsv(text, this.delimiter);
+		this.delimiter = delimiter;
+		this.table = table;
 		this.undoStack = [];
 		this.redoStack = [];
-		this.render(this.showStatus, !!document);
+		this.render(this.showStatus);
 		// Normalise the baseline like loadText, so own writes do not look dirty.
-		this.original = document?.baseline ?? this.getViewData();
+		this.original = baseline;
 		this.dirty = false;
 		return true;
 	}
 
 	/** Empties the grid without writing anything back. */
 	reset(): void {
+		this.savedView = undefined;
+		this.rowFilters = [];
 		this.table = { headers: [], rows: [], raggedRows: [] };
 		this.original = "";
+		this.savedDiskText = "";
 		this.dirty = false;
 		this.undoStack = [];
 		this.redoStack = [];
@@ -701,6 +729,14 @@ export class GridController implements CsvSource {
 		if (!fileRows) return stringifyCsv(this.table, this.delimiter);
 		const order = this.table.rows.map((_, i) => i).sort((a, b) => (fileRows[a] ?? a) - (fileRows[b] ?? b));
 		return stringifyCsv(reorderRows(this.table, order), this.delimiter);
+	}
+
+	getDelimiter(): string {
+		return this.delimiter;
+	}
+
+	syncSavedViewSettings(text: string): void {
+		if (!this.reload(text)) this.table = { ...this.table, savedViews: parseCsv(text, this.delimiter).savedViews };
 	}
 
 	/** The parsed table, so the owner can scan it for wikilinks. */
@@ -725,32 +761,32 @@ export class GridController implements CsvSource {
 		return this.dirty;
 	}
 
-	/**
-	 * Adopts `savedText` as the baseline `isDirty` compares against.
-	 *
-	 * Called once a vault write succeeds. Without it the reference stayed at the
-	 * text loaded at open time, so the grid reported "modified" forever — which
-	 * also made `reload` refuse every external change, because it treats a dirty
-	 * grid as unsaved work it must not throw away.
-	 *
-	 * If the grid moved on while the write was in flight the newer edit is
-	 * still unsaved, so the baseline is only adopted when the grid still
-	 * matches what was actually written.
-	 */
-	markSaved(savedText: string): void {
-		if (this.getViewData() !== savedText) return;
+	setSaving(saving: boolean): void {
+		this.saving = saving;
+	}
+
+	getSavedDiskText(): string {
+		return this.savedDiskText;
+	}
+
+	/** Advance to the persisted baseline even if a newer edit is queued. */
+	markSaved(savedText: string, submittedText = savedText): void {
+		this.savedDiskText = savedText;
 		this.original = savedText;
-		this.dirty = false;
+		if (savedText !== submittedText) {
+			this.table = { ...this.table, savedViews: parseCsv(savedText, this.delimiter).savedViews };
+		}
+		this.dirty = this.getViewData() !== savedText;
 		this.updateStatus();
 	}
 
 	// ── Focus & selection ──────────────────────────────────────────────────
 
-	/** How many rows the grid may draw, after the embed row limit. */
+	/** How many rows the grid may draw, after the row limit. */
 	private visibleRows(): number {
 		// With a search, the limit counts matches. Their file indexes can be
 		// anywhere in the CSV, so navigation still spans the full model.
-		return this.filterQuery.trim() ? this.table.rows.length : visibleRowCount(this.table.rows.length, this.rowLimit);
+		return this.isFiltered() ? this.table.rows.length : visibleRowCount(this.table.rows.length, this.getRowLimit());
 	}
 
 	/**
@@ -760,9 +796,10 @@ export class GridController implements CsvSource {
 	 */
 	private recomputeFilter(): void {
 		const hidden = new Set<number>();
-		if (this.filterQuery.trim() !== "") {
-			const matches = matchingRowIndexes(this.table, this.filterQuery, this.filterColumn);
-			const shown = new Set(this.rowLimit === null ? matches : matches.slice(0, this.rowLimit));
+		if (this.isFiltered()) {
+			const matches = this.matchingRows();
+			const limit = this.getRowLimit();
+			const shown = new Set(limit === null ? matches : matches.slice(0, limit));
 			const rows = this.visibleRows();
 			for (let row = 0; row < rows; row++) if (!shown.has(row)) hidden.add(row);
 		}
@@ -787,7 +824,7 @@ export class GridController implements CsvSource {
 		// A null selection has no anchor to extend, so shift/ctrl start fresh.
 		const base = this.selection ?? { anchor: focus, focus, extras: [] };
 		const next = clampFocus(focus, this.size());
-		if (this.hiddenColumns.has(next.col)) next.col = this.shownColumns.find(col => col >= next.col) ?? this.shownColumns[this.shownColumns.length - 1] ?? 0;
+		if (this.hiddenColumns.has(next.col)) next.col = this.editableColumns.find(col => col >= next.col) ?? this.editableColumns.at(-1) ?? 0;
 		if (extend) {
 			this.selection = shiftTo(base, next);
 		} else if (additive) {
@@ -806,7 +843,7 @@ export class GridController implements CsvSource {
 	 */
 	private fullRowSelected(): number | null {
 		const cells = this.getSelectedCells();
-		const cols = this.shownColumns.length;
+		const cols = this.editableColumns.length;
 		if (cols === 0 || cells.length !== cols) return null;
 		const row = cells[0]?.row;
 		if (row === undefined) return null;
@@ -837,10 +874,10 @@ export class GridController implements CsvSource {
 	}
 
 	private nextCell(from: Focus, direction: Direction): Focus {
-		const position = this.shownColumns.indexOf(from.col);
+		const position = this.editableColumns.indexOf(from.col);
 		const next = nextFocus({ row: from.row, col: Math.max(0, position) },
-			{ rows: this.visibleRows(), cols: this.shownColumns.length }, direction);
-		return { row: next.row, col: this.shownColumns[next.col] ?? 0 };
+			{ rows: this.visibleRows(), cols: this.editableColumns.length }, direction);
+		return { row: next.row, col: this.editableColumns[next.col] ?? 0 };
 	}
 
 	moveFocus(direction: Direction, extend: boolean): void {
@@ -1009,6 +1046,10 @@ export class GridController implements CsvSource {
 		}, 0);
 	}
 
+	commitPendingEdit(): void {
+		this.commitEdit(undefined, false);
+	}
+
 	private commitEdit(focusAfter?: Focus, reclaimFocus = true): void {
 		const editor = this.editor;
 		const origin = this.editorOrigin;
@@ -1021,12 +1062,15 @@ export class GridController implements CsvSource {
 		const value = editor.value;
 		const oldValue = this.table.rows[origin.row]?.[origin.col] ?? "";
 		const changed = oldValue !== value;
+		let headerChanged = false;
 		const autoFit = this.host.getColumnWidthLimits?.()?.autoFit ?? true;
 		const oldWidest =
 			changed && autoFit ? widestTextInColumn(this.tableForAutoFit(), origin.col) : "";
 		if (changed) {
+			const previous = columnPresentation(this.table.rows, origin.col);
 			this.recordUndo();
 			this.table = setCell(this.table, origin.row, origin.col, value);
+			headerChanged = previous.type !== columnPresentation(this.table.rows, origin.col).type;
 			this.dirty = true;
 			const cell = this.cellByKey.get(`${origin.row}:${origin.col}`);
 			if (cell) {
@@ -1045,12 +1089,12 @@ export class GridController implements CsvSource {
 			autoFit &&
 			widestTextInColumn(this.tableForAutoFit(), origin.col) !== oldWidest;
 		const nextFileRow = focusAfter && this.table.fileRows?.[focusAfter.row];
-		const needsRebuild = this.refreshPending || widthChanged || (changed && !!this.embedSort) ||
-			(changed && (this.rowLimit !== null || this.visibleRows() > VIRTUAL_ROW_THRESHOLD) && this.filterQuery.trim() !== "");
+		const needsRebuild = this.refreshPending || headerChanged || widthChanged || (changed && (this.hasViewOrder() || this.savedView?.hideEmptyColumns)) ||
+			(changed && (this.containerEl.hasClass("super-csv-editor-embed") || this.getRowLimit() !== null || this.visibleRows() > VIRTUAL_ROW_THRESHOLD) && this.isFiltered());
 		this.refreshPending = false;
 		if (needsRebuild) {
 			this.render(this.showStatus);
-		} else if (changed && this.filterQuery.trim() !== "") {
+		} else if (changed && this.isFiltered()) {
 			// Update only the edited row's filter visibility without rebuilding the table.
 			this.recomputeFilter();
 			this.rowEls.get(origin.row)?.classList.toggle(
@@ -1061,6 +1105,7 @@ export class GridController implements CsvSource {
 		}
 		if (focusAfter) this.setFocus(this.restoreRow(focusAfter, nextFileRow));
 		else this.paint();
+		if (!needsRebuild) this.refreshDurationCells();
 	}
 
 	/**
@@ -1094,11 +1139,8 @@ export class GridController implements CsvSource {
 		if (origin.row >= last) {
 			const col = origin.col;
 			this.commitEdit();
-			// addRow() re-renders, so the new cell is on screen and can be
-			// focused; opening the editor at once means the user can keep typing
-			// the next line without a second keystroke.
-			this.addRow();
-			this.startEdit(last + 1, col);
+			this.addRowAtEnd();
+			this.startEdit(this.focus.row, col);
 			return;
 		}
 		this.commitEdit(nextFocus(origin, this.size(), "down"));
@@ -1120,6 +1162,7 @@ export class GridController implements CsvSource {
 			this.refresh();
 			return;
 		}
+		this.refreshDurationCells();
 		this.paint();
 	}
 
@@ -1139,7 +1182,7 @@ export class GridController implements CsvSource {
 			return;
 		}
 		this.redoStack.push(this.table);
-		this.table = previous;
+		this.table = { ...previous, savedViews: this.table.savedViews };
 		this.dirty = this.getViewData() !== this.original;
 		this.render(this.showStatus);
 		this.host.onChange();
@@ -1152,7 +1195,7 @@ export class GridController implements CsvSource {
 			return;
 		}
 		this.undoStack.push(this.table);
-		this.table = next;
+		this.table = { ...next, savedViews: this.table.savedViews };
 		this.dirty = this.getViewData() !== this.original;
 		this.render(this.showStatus);
 		this.host.onChange();
@@ -1184,27 +1227,66 @@ export class GridController implements CsvSource {
 		return row < 0 ? focus : { ...focus, row };
 	}
 
-	private applyEmbedSort(): void {
-		if (!this.embedSort) return;
-		const header = this.embedSort.column.toLowerCase();
-		const col = this.table.headers.findIndex(value => stripInvisible(value).trim().toLowerCase() === header);
-		if (col < 0 && !this.table.fileRows) return;
-		if (this.table.fileRows?.length !== this.table.rows.length) {
-			const previous = this.table.fileRows;
-			this.table = { ...this.table, fileRows: this.table.rows.map((_, i) => previous?.[i] ?? i) };
-		}
-		const ids = this.table.fileRows!;
-		const order = col < 0 ? ids.map((_, i) => i).sort((a, b) => ids[a]! - ids[b]!)
-			: sortedRowIndexes(this.table, col, this.embedSort.direction);
-		if (order.every((row, index) => row === index)) return;
-		const position = order.indexOf(this.focus.row);
-		this.focus = { ...this.focus, row: Math.max(0, position) };
-		if (this.selection) this.selection = { anchor: this.focus, focus: this.focus, extras: [] };
-		this.table = reorderRows(this.table, order);
+	private hasViewOrder(): boolean {
+		return this.savedView?.group !== undefined || viewSorts(this.savedView).length > 0;
 	}
 
-	private render(showStatus: boolean, alreadySorted = false): void {
-		if (!alreadySorted) this.applyEmbedSort();
+	private applyViewOrder(): void {
+		if (!this.hasViewOrder() && !this.table.fileRows) return;
+		const ids = this.table.fileRows ?? this.table.rows.map((_, index) => index);
+		const group = this.savedView?.group;
+		const groupCol = group === undefined ? -1 : viewColumn(this.table.headers, group);
+		const groupSign = this.savedView?.groupDirection === "desc" ? -1 : 1;
+		const groupType = this.columnTypes.get(groupCol);
+		const compareGroups = groupType ? rowComparator(groupCol, this.savedView?.groupDirection ?? "asc", this.table.rows, groupType) : undefined;
+		const comparators = viewSorts(this.savedView).flatMap(rule => {
+			const col = viewColumn(this.table.headers, rule.column);
+			return col < 0 ? [] : [rowComparator(col, rule.direction, this.table.rows, this.columnTypes.get(col))];
+		});
+		const collator = new Intl.Collator(undefined, { numeric: true });
+		const order = this.table.rows.map((_, index) => index).sort((a, b) => {
+			const first = this.table.rows[a]!;
+			const second = this.table.rows[b]!;
+			if (groupCol >= 0) {
+				const left = first[groupCol] ?? "";
+				const right = second[groupCol] ?? "";
+				if (left !== right) return compareGroups?.(first, second) || groupSign * (collator.compare(left, right) || (left < right ? -1 : 1));
+			}
+			for (const compare of comparators) {
+				const result = compare(first, second);
+				if (result) return result;
+			}
+			return ids[a]! - ids[b]!;
+		});
+		const ordered = order.every((row, index) => row === index);
+		if (!ordered) {
+			const position = order.indexOf(this.focus.row);
+			this.focus = { ...this.focus, row: Math.max(0, position) };
+			this.selection = null;
+		}
+		this.table = ordered ? { ...this.table, fileRows: ids } : reorderRows({ ...this.table, fileRows: ids }, order);
+		if (!this.hasViewOrder()) this.table = { ...this.table, fileRows: undefined };
+	}
+
+	private render(showStatus: boolean): void {
+		this.stopDurationTimer();
+		this.columnTypes = viewColumnTypes(this.table.headers, columnCount(this.table), this.savedView);
+		this.durationColumns = this.calculateLogDuration ? logDurationColumns(this.table.headers) : undefined;
+		this.columnFormulas.clear();
+		this.columnButtons.clear();
+		this.rowButtonActions.clear();
+		const sources = this.calculateLogDuration ? formulaSources(this.table.headers, columnCount(this.table), this.savedView) : new Map<number, string>();
+		const formulas = namedFormulaSources(this.table.headers, columnCount(this.table), this.savedView, sources);
+		if (this.calculateLogDuration) {
+			for (const [col, source] of sources) {
+				try {
+					this.columnFormulas.set(col, compileObsidianFormula(source, this.table.headers, this.columnTypes, { formulas }));
+				} catch {
+					// A formula whose referenced column was removed leaves the stored value visible.
+				}
+			}
+		}
+		this.applyViewOrder();
 		const container = this.containerEl;
 		// `render()` throws the whole grid away and builds a new one, so the
 		// scroll box is a NEW element and its scrollLeft starts at 0. Anything
@@ -1254,17 +1336,53 @@ export class GridController implements CsvSource {
 		// is destroyed here; the popover lives outside the container.
 		this.suggest?.close();
 		this.suggest = null;
+		const unavailable = this.host.getUnavailableMessage?.(this.table);
+		if (unavailable) {
+			this.editableColumns = [];
+			this.selection = null;
+			container.createDiv({ cls: "super-csv-editor-links-empty", attr: { role: "status" }, text: unavailable });
+			return;
+		}
 
 		const cols = columnCount(this.table);
+		const hiddenViewColumns = new Set(this.savedView?.hiddenColumns?.map(viewColumnKey));
+		this.hiddenColumnTitles = new Set(this.savedView?.hiddenColumnTitles?.map(viewColumnKey));
+		const savedColumnOrder = this.savedView?.columnOrder;
+		const references = displayedViewColumns(this.table.headers, cols, this.savedView);
+		const buttons = new Map(this.savedView?.columnButtons?.map(button => [viewColumnKey(button.column), button]));
+		references.forEach((column, index) => {
+			const button = column.virtual && buttons.get(viewColumnKey(column));
+			if (!button) return;
+			this.columnButtons.set(index, button);
+			try {
+				this.rowButtonActions.set(index, compileRowButton(button, this.table.headers, this.columnTypes, formulas));
+			} catch {
+				// Keep the property available to edit when a referenced column changes.
+			}
+		});
+		this.displayedColumns = references;
 		this.hiddenColumns.clear();
 		this.shownColumns = [];
-		for (let col = 0; col < cols; col++) {
-			const header = stripInvisible(this.table.headers[col] ?? "").trim().toLowerCase();
-			if (this.hiddenHeaders.has(header)) this.hiddenColumns.add(col);
-			else this.shownColumns.push(col);
-		}
-		if (this.hiddenColumns.has(this.focus.col)) this.focus.col = this.shownColumns[0] ?? 0;
 		const visible = this.visibleRows();
+		const populated = new Set<number>();
+		const hideEmpty = this.savedView?.hideEmptyColumns;
+		if (hideEmpty) {
+			for (let row = 0; row < visible && populated.size < cols; row++) {
+				if (this.hiddenRows.has(row)) continue;
+				this.table.rows[row]?.forEach((value, col) => {
+					if (value.trim()) populated.add(col);
+				});
+			}
+		}
+		references.forEach((reference, col) => {
+			if (hiddenViewColumns.has(viewColumnKey(reference)) || (hideEmpty && !reference.virtual && !this.columnFormulas.has(col) && !populated.has(col))) this.hiddenColumns.add(col);
+			else this.shownColumns.push(col);
+		});
+		if (savedColumnOrder?.length) {
+			this.shownColumns = orderedViewColumnIndexes(references, savedColumnOrder).filter(col => !this.hiddenColumns.has(col));
+		}
+		this.editableColumns = this.shownColumns.filter(col => col < cols);
+		if (this.hiddenColumns.has(this.focus.col)) this.focus.col = this.editableColumns[0] ?? 0;
 
 		// A real <table> keeps every column aligned on its own, which a stack of
 		// per-row CSS grids cannot do. table-layout: fixed then makes each column
@@ -1274,6 +1392,7 @@ export class GridController implements CsvSource {
 		// shrink-wraps the table, so the strip is exactly as tall as the grid.
 		const wrap = scroll.createDiv({ cls: "super-csv-editor-grid-wrap" });
 		const table = wrap.createEl("table", { cls: "super-csv-editor-grid" });
+		const showSpacer = this.fillSlack && this.stretchedColumn() === undefined;
 
 		// Widths live on <col>, not on the cells, so every row honours them and
 		// the header cannot drift away from the data below it.
@@ -1286,7 +1405,8 @@ export class GridController implements CsvSource {
 		// agree on which line a cell came from. The cell must exist even when
 		// empty, or the header row would be one cell short and every column would
 		// sit under the wrong band.
-		headRow.createEl("th", {
+		const showRowNumbers = this.gutterWidth() > 0;
+		if (showRowNumbers) headRow.createEl("th", {
 			cls: "super-csv-editor-cell is-gutter-cell is-header-cell",
 			text: "0",
 		});
@@ -1295,15 +1415,26 @@ export class GridController implements CsvSource {
 				cls: "super-csv-editor-cell is-header-cell",
 				attr: { "data-col": String(col) },
 			});
-			cell.setText(stripInvisible(this.table.headers[col] ?? ""));
+			const reference = references[col]!;
+			const icon = this.columnButtons.has(col) ? BUTTON_ICON
+				: reference.virtual || this.columnFormulas.has(col) ? FORMULA_ICON
+				: columnPresentation(this.table.rows, col, this.columnTypes.get(col)).icon;
+			const title = stripInvisible(reference.header);
+			const { label } = this.createColumnHeading(cell, title, icon);
+			if (this.hiddenColumnTitles.has(viewColumnKey(reference))) {
+				label.hidden = true;
+				cell.setAttribute("aria-label", title);
+				cell.title = title;
+			}
+			if (!reference.virtual || this.columnButtons.has(col)) this.addResizeHandle(cell, col);
+			cell.addEventListener("contextmenu", event => {
+				if (this.columnButtons.has(col)) this.showButtonColumnMenu(event, col);
+				else if (!reference.virtual || this.host.onSetColumnTitleHidden) this.showColumnMenu(event, col);
+			});
+			if (reference.virtual) continue;
 			// The header doubles as the rename affordance, so it keeps its own
 			// double-click; the resize handle stops it from ever reaching it.
 			cell.addEventListener("dblclick", () => this.promptRenameColumn(col));
-			cell.addEventListener("contextmenu", (event) => {
-				event.preventDefault();
-				event.stopPropagation();
-				this.showColumnMenu(event, col);
-			});
 			// A click on the column header (not a drag, not the resize handle)
 			// selects the whole column. addColumnDrag already tracks whether a
 			// real drag happened; the resize handle stops propagation so it
@@ -1326,14 +1457,12 @@ export class GridController implements CsvSource {
 				}
 				this.selectColumn(col, event.ctrlKey || event.metaKey);
 			});
-			this.addResizeHandle(cell, col);
 			this.addColumnDrag(cell, col);
 		}
 
-		// The ghost slot the "+" is drawn in. It needs a cell in every row: table
-		// cells map onto columns left to right, so a missing cell would shift
-		// everything after it onto the wrong band.
-		const ghostCell = headRow.createEl("th", { cls: "super-csv-editor-cell is-ghost-col" });
+		const ghostCell = this.showAddButtons
+			? headRow.createEl("th", { cls: "super-csv-editor-cell is-ghost-col" })
+			: null;
 		// The slack filler only belongs to the full view. It exists to stop the
 		// leftover width being shared out between the real columns (which
 		// stretched the gutter), and it does that by claiming all the space —
@@ -1341,12 +1470,24 @@ export class GridController implements CsvSource {
 		// table. An embed therefore omits it and lets the table size to its
 		// columns, so the box ends at the last column instead of running to the
 		// edge of the note.
-		if (this.fillSlack) {
+		if (showSpacer) {
 			headRow.createEl("th", { cls: "super-csv-editor-cell is-spacer" });
 		}
 
 		const raggedSet = new Set(this.table.raggedRows);
+		const isEmbed = container.hasClass("super-csv-editor-embed");
+		const positions = new Map<number, number>();
+		if (isEmbed && this.hiddenRows.size) {
+			for (let row = 0; row < visible; row++) {
+				if (!this.hiddenRows.has(row)) positions.set(row, positions.size + 1);
+			}
+		}
 		const drawRow = (tbody: HTMLElement, row: number): void => {
+			const group = groups.get(row);
+			if (group !== undefined) {
+				const heading = tbody.createEl("tr").createEl("th", { cls: "super-csv-editor-group", text: group || "Empty" });
+				heading.colSpan = this.shownColumns.length + Number(!!ghostCell) + Number(showRowNumbers) + Number(showSpacer);
+			}
 			const isRagged = raggedSet.has(row);
 			const rowEl = tbody.createEl("tr", {
 				cls: isRagged ? "super-csv-editor-row is-ragged" : "super-csv-editor-row",
@@ -1361,28 +1502,56 @@ export class GridController implements CsvSource {
 			// data-row/data-col, so selection, editing and the clipboard all skip
 			// it, and it can never be written back to the CSV. Right-click opens
 			// a row-scoped menu so the number acts as a row handle.
-			rowEl.createEl("td", {
+			if (showRowNumbers) rowEl.createEl("td", {
 				cls: "super-csv-editor-cell is-gutter-cell",
-				text: String((this.table.fileRows?.[row] ?? row) + 1),
+				text: String(isEmbed ? (positions.get(row) ?? row + 1) : (this.table.fileRows?.[row] ?? row) + 1),
 			});
 			for (const col of this.shownColumns) {
 				const value = this.table.rows[row]?.[col] ?? "";
 				const cell = rowEl.createEl("td", {
 					cls: `super-csv-editor-cell${value === "" ? " is-empty" : ""}`,
-					attr: { "data-row": String(row), "data-col": String(col) },
+					attr: references[col]?.virtual
+						? { "aria-readonly": "true", "data-col": String(col) }
+						: { "data-row": String(row), "data-col": String(col) },
 				});
-				this.renderCell(cell, value);
+				const button = this.columnButtons.get(col);
+				if (button) {
+					const label = viewButtonActions[button.action];
+					const values = this.table.rows[row] ?? [];
+					const action = this.rowButtonActions.get(col);
+					const ready = action?.isEnabled(values, Date.now());
+					cell.addClass("super-csv-editor-action-cell");
+					cell.removeClass("is-empty");
+					cell.removeAttribute("aria-readonly");
+					cell.createEl("button", {
+						cls: "super-csv-editor-row-action",
+						text: button.emoji,
+						attr: { type: "button", title: label, "aria-label": label },
+					}).disabled = !ready;
+				} else this.renderCell(cell, value);
 				this.cellByKey.set(`${row}:${col}`, cell);
 			}
 			// The ghost slot (where the "+" is drawn) and, in the full view, the
 			// slack filler that closes the row. Neither carries
 			// data-row/data-col, so selection, editing and the clipboard skip
 			// them and they can never be written back to the CSV.
-			rowEl.createEl("td", { cls: "super-csv-editor-cell is-ghost-col" });
-			if (this.fillSlack) {
+			if (ghostCell) rowEl.createEl("td", { cls: "super-csv-editor-cell is-ghost-col" });
+			if (showSpacer) {
 				rowEl.createEl("td", { cls: "super-csv-editor-cell is-spacer" });
 			}
 		};
+		const groups = new Map<number, string>();
+		const group = this.savedView?.group;
+		const groupCol = group === undefined ? -1 : viewColumn(this.table.headers, group);
+		if (groupCol >= 0) {
+			let previous: string | undefined;
+			for (let row = 0; row < visible; row++) {
+				if (this.hiddenRows.has(row)) continue;
+				const value = this.table.rows[row]?.[groupCol] ?? "";
+				if (value !== previous) groups.set(row, value);
+				previous = value;
+			}
+		}
 		if (visible > VIRTUAL_ROW_THRESHOLD) {
 			const rows: number[] = [];
 			for (let row = 0; row < visible; row++) {
@@ -1394,7 +1563,10 @@ export class GridController implements CsvSource {
 					this.rowEls.delete(row);
 					for (const col of this.shownColumns) this.cellByKey.delete(`${row}:${col}`);
 				},
-				() => this.editorOrigin?.row, () => this.paint(false));
+				() => this.editorOrigin?.row, () => {
+					this.refreshDurationCells();
+					this.paint(false);
+				});
 		} else {
 			const body = table.createEl("tbody");
 			this.wireBody(body);
@@ -1430,7 +1602,7 @@ export class GridController implements CsvSource {
 		// meaning the user has to infer. It must be ONE text node: splitting it
 		// into spans so each character rotates independently renders every glyph
 		// sideways, which is illegible.
-		if (this.showAddButtons) {
+		if (ghostCell) {
 			const addColBar = wrap.createDiv({ cls: "super-csv-editor-add-col" });
 			addColBar.setText("+ new column");
 			addColBar.setAttribute("aria-label", "Add column");
@@ -1442,6 +1614,7 @@ export class GridController implements CsvSource {
 		this.statusEl = showStatus
 			? container.createDiv({ cls: "super-csv-editor-status" })
 			: null;
+		this.refreshDurationCells();
 		this.paint(!this.virtualRows);
 		this.updateStatus();
 		// Put the horizontal scroll back where the user had it. Assigned as a
@@ -1470,6 +1643,10 @@ export class GridController implements CsvSource {
 			const target = event.target as HTMLElement | null;
 			if (!target || target.closest(EDITOR_SELECTOR)) return;
 			if (target.closest(".super-csv-editor-checkbox")) return;
+			if (target.closest(".super-csv-editor-row-action")) {
+				event.preventDefault();
+				return;
+			}
 
 			const gutter = target.closest<HTMLElement>(
 				".super-csv-editor-cell.is-gutter-cell",
@@ -1531,6 +1708,11 @@ export class GridController implements CsvSource {
 		tbody.addEventListener("contextmenu", (event) => {
 			const target = event.target as HTMLElement | null;
 			if (!target) return;
+			const actionCell = target.closest<HTMLElement>(".super-csv-editor-action-cell");
+			if (actionCell) {
+				this.showButtonColumnMenu(event, Number(actionCell.dataset.col), false);
+				return;
+			}
 			const gutter = target.closest<HTMLElement>(
 				".super-csv-editor-cell.is-gutter-cell",
 			);
@@ -1553,13 +1735,21 @@ export class GridController implements CsvSource {
 			if (!isSelected(this.selection, { row, col }, this.hiddenRows)) {
 				this.setFocus({ row, col });
 			}
-			this.showCellMenu(event);
+			this.showCellMenu(event, row);
 		});
 
-		// Delegated link clicks (external URLs + wikilinks) and boolean checkbox toggles.
+		// Delegated row actions and links.
 		tbody.addEventListener("click", (event) => {
 			const target = event.target as HTMLElement | null;
 			if (!target) return;
+			const button = target.closest<HTMLButtonElement>(".super-csv-editor-row-action");
+			if (button) {
+				event.stopPropagation();
+				const row = Number(button.closest("tr")?.dataset.row);
+				const col = Number(button.closest("td")?.dataset.col);
+				if (!button.disabled && Number.isSafeInteger(row) && Number.isSafeInteger(col)) this.runRowButton(row, col);
+				return;
+			}
 			const extLink = target.closest<HTMLAnchorElement>("a.super-csv-editor-link");
 			if (extLink) {
 				event.preventDefault();
@@ -1601,7 +1791,8 @@ export class GridController implements CsvSource {
 			this.recordUndo();
 			this.table = setCell(this.table, row, col, next);
 			this.dirty = true;
-			if (this.filterQuery.trim() || this.embedSort) this.render(this.showStatus);
+			if (this.isFiltered() || this.hasViewOrder()) this.render(this.showStatus);
+			else this.refreshDurationCells();
 			this.host.onChange();
 			this.updateStatus();
 		});
@@ -1609,7 +1800,7 @@ export class GridController implements CsvSource {
 
 	// ── Context menu ───────────────────────────────────────────────────────
 
-	private showCellMenu(event: MouseEvent): void {
+	private showCellMenu(event: MouseEvent, row: number): void {
 		const cells = this.getSelectedCells();
 		const one = cells.length === 1;
 		const label = one ? "cell" : `${cells.length} cells`;
@@ -1623,9 +1814,7 @@ export class GridController implements CsvSource {
 		const hasLink = !!linkTarget && linkTarget !== "#";
 
 		const rowCount = new Set(cells.map((c) => c.row)).size;
-		const colCount = new Set(cells.map((c) => c.col)).size;
 		const rowLabel = rowCount > 1 ? `Delete ${rowCount} rows` : "Delete row";
-		const colLabel = colCount > 1 ? `Delete ${colCount} columns` : "Delete column";
 
 		const menu = new Menu();
 		if (hasLink) {
@@ -1682,6 +1871,9 @@ export class GridController implements CsvSource {
 		menu.addItem((item) =>
 			item.setTitle("Insert row below").setIcon("plus").onClick(() => this.addRow()),
 		);
+		menu.addItem((item) =>
+			item.setTitle("Duplicate row").setIcon("copy").onClick(() => this.duplicateRow(row)),
+		);
 		menu.addSeparator();
 		menu.addItem((item) =>
 			item
@@ -1706,10 +1898,7 @@ export class GridController implements CsvSource {
 		menu.addItem((item) =>
 			item.setTitle(rowLabel).setIcon("trash").onClick(() => this.removeRow()),
 		);
-		menu.addSeparator();
-		menu.addItem((item) =>
-			item.setTitle(colLabel).setIcon("trash").onClick(() => this.removeColumn()),
-		);
+
 
 		menu.showAtMouseEvent(event);
 	}
@@ -1749,6 +1938,9 @@ export class GridController implements CsvSource {
 				this.addRow();
 			}),
 		);
+		menu.addItem((item) =>
+			item.setTitle("Duplicate row").setIcon("copy").onClick(() => this.duplicateRow(row)),
+		);
 		menu.addSeparator();
 		menu.addItem((item) =>
 			item.setTitle("Delete row").setIcon("trash").onClick(() => {
@@ -1763,9 +1955,56 @@ export class GridController implements CsvSource {
 		menu.showAtMouseEvent(event);
 	}
 
+	getColumnReference(col: number): ViewColumnReference | undefined {
+		return this.displayedColumns[col];
+	}
+
+	private addColumnTitleItem(menu: Menu, col: number): void {
+		const column = this.getColumnReference(col);
+		if (!column || !this.host.onSetColumnTitleHidden || this.host.allowViewTransforms?.() === false) return;
+		const hidden = this.hiddenColumnTitles.has(viewColumnKey(column));
+		menu.addItem(item => item.setTitle(hidden ? "Show title" : "Hide title")
+			.setIcon(hidden ? "eye" : "eye-off")
+			.onClick(() => this.host.onSetColumnTitleHidden?.(col, !hidden)));
+	}
+
+	private showButtonColumnMenu(event: MouseEvent, col: number, header = true): void {
+		const host = this.host;
+		if (!host.onHideColumn && !host.onEditButtonColumn && !(header && (host.onDeleteButtonColumn || host.onSetColumnTitleHidden))) return;
+		event.preventDefault();
+		event.stopPropagation();
+		const menu = Menu.forEvent(event);
+		if (host.onHideColumn) menu.addItem(item => item.setTitle("Hide column").setIcon("eye-off").onClick(() => host.onHideColumn?.(col)));
+		if (header) this.addColumnTitleItem(menu, col);
+		if (host.onEditButtonColumn) menu.addItem(item => item.setTitle("Edit button").setIcon("pencil").onClick(() => host.onEditButtonColumn?.(col)));
+		if (header && host.onDeleteButtonColumn) menu.addItem(item => item.setTitle("Delete column").setIcon("trash").setWarning(true).onClick(() => host.onDeleteButtonColumn?.(col)));
+		menu.showAtMouseEvent(event);
+	}
+
 	private showColumnMenu(event: MouseEvent, col: number): void {
-		const menu = new Menu();
+		event.preventDefault();
+		event.stopPropagation();
+		const menu = Menu.forEvent(event);
 		const last = columnCount(this.table) - 1;
+		const canTransform = this.host.allowViewTransforms?.() !== false;
+		if (canTransform && this.host.onHideColumn) {
+			menu.addItem(item => item.setTitle("Hide column").setIcon("eye-off").onClick(() => this.host.onHideColumn?.(col)));
+		}
+		this.addColumnTitleItem(menu, col);
+		if (this.getColumnReference(col)?.virtual) {
+			menu.showAtMouseEvent(event);
+			return;
+		}
+		if (canTransform) {
+			const header = this.table.headers[col];
+			const unavailable = !!this.host.onSortColumn && (header === undefined || viewColumn(this.table.headers, header) !== col);
+			menu.addItem(item => item.setTitle("Sort ascending").setIcon("arrow-down-a-z").setDisabled(unavailable).onClick(() => this.sortBy(col, "asc")));
+			menu.addItem(item => item.setTitle("Sort descending").setIcon("arrow-down-z-a").setDisabled(unavailable).onClick(() => this.sortBy(col, "desc")));
+			if (this.host.onSearchColumn) {
+				menu.addItem(item => item.setTitle("Search on this column").setIcon("search").onClick(() => this.host.onSearchColumn?.(col)));
+			}
+			menu.addSeparator();
+		}
 		menu.addItem((item) =>
 			item
 				.setTitle("Move column left")
@@ -1798,28 +2037,6 @@ export class GridController implements CsvSource {
 		menu.addSeparator();
 		menu.addItem((item) =>
 			item
-				.setTitle("Sort ascending")
-				.setIcon("arrow-up")
-				.onClick(() => this.sortBy(col, "asc")),
-		);
-		menu.addItem((item) =>
-			item
-				.setTitle("Sort descending")
-				.setIcon("arrow-down")
-				.onClick(() => this.sortBy(col, "desc")),
-		);
-		if (this.host.onSearchColumn) {
-			menu.addSeparator();
-			menu.addItem((item) =>
-				item
-					.setTitle("Search on this column")
-					.setIcon("search")
-					.onClick(() => this.host.onSearchColumn?.(col)),
-			);
-		}
-		menu.addSeparator();
-		menu.addItem((item) =>
-			item
 				.setTitle("Rename column")
 				.setIcon("pencil")
 				.onClick(() => this.promptRenameColumn(col)),
@@ -1829,21 +2046,19 @@ export class GridController implements CsvSource {
 			item
 				.setTitle("Delete column")
 				.setIcon("trash")
-				.onClick(() => {
-					// Same rule as the row menu: right-clicking a header means
-					// "this column", so select it when nothing else is selected.
-					const selectedCols = new Set(this.getSelectedCells().map((c) => c.col));
-					if (!selectedCols.has(col)) this.selectColumn(col);
-					this.removeColumn();
-				}),
+				.onClick(() => this.removeColumn(col)),
 		);
 		menu.showAtMouseEvent(event);
 	}
 
 	private sortBy(col: number, direction: "asc" | "desc"): void {
-		if (this.embedSort) {
-			this.embedSort = { column: this.table.headers[col] ?? "", direction };
-			this.renderOrDefer();
+		if (this.host.allowViewTransforms?.() === false) return;
+		if (this.host.onSortColumn) {
+			this.host.onSortColumn(col, direction);
+			return;
+		}
+		if (this.hasViewOrder()) {
+			this.flashStatus("Use the view toolbar to change the row order");
 			return;
 		}
 		this.mutate((t) => sortRows(t, col, direction), this.focus);
@@ -1851,6 +2066,22 @@ export class GridController implements CsvSource {
 	}
 
 	// ── Clipboard actions ──────────────────────────────────────────────────
+
+	copyVisibleRows(): Promise<void> {
+		const rows = this.matchingRows().slice(0, this.getRowLimit() ?? undefined);
+		const columns = this.shownColumns.filter(col => !this.columnButtons.has(col));
+		if (!rows.length || !columns.length) return Promise.resolve();
+		const now = Date.now();
+		return this.writeClipboard(serializeMarkdownTable(
+			columns.map(col => this.displayedColumns[col]?.header ?? ""),
+			rows.map(row => {
+				const values = this.table.rows[row] ?? [];
+				return columns.map(col => this.displayedColumns[col]?.virtual
+					? this.columnFormulas.get(col)?.(values, now).text ?? ""
+					: values[col] ?? "");
+			}),
+		));
+	}
 
 	private async writeClipboard(text: string): Promise<void> {
 		if (!text) return;
@@ -1870,6 +2101,7 @@ export class GridController implements CsvSource {
 			return;
 		}
 		this.statusEl.setText(message);
+		this.statusEl.addClass("is-feedback");
 		if (this.flashTimer !== null) window.clearTimeout(this.flashTimer);
 		this.flashTimer = window.setTimeout(() => {
 			this.flashTimer = null;
@@ -1956,6 +2188,7 @@ export class GridController implements CsvSource {
 	this.recordUndo();
 	const out = clone(this.table);
 	for (let row = 0; row < out.rows.length; row++) {
+		if (this.rowFilters.length && this.hiddenRows.has(row)) continue;
 		const cells = out.rows[row];
 		if (!cells) continue;
 		const startCol = column !== null ? column : 0;
@@ -1970,7 +2203,7 @@ export class GridController implements CsvSource {
 		}
 	}
 	// Headers too (only when searching across the whole sheet).
-	if (column === null) {
+	if (column === null && !this.rowFilters.length) {
 		for (let col = 0; col < out.headers.length; col++) {
 			const value = out.headers[col] ?? "";
 			const matches = value.match(pattern);
@@ -2054,8 +2287,9 @@ private clearSelection(): void {
 		const keepScrollTop = keepScroll?.scrollTop ?? 0;
 		const keepScrollLeft = keepScroll?.scrollLeft ?? 0;
 
+		const originFileRow = this.table.fileRows?.[origin.row];
 		this.render(this.showStatus);
-		this.setFocus(origin);
+		this.setFocus(this.restoreRow(origin, originFileRow));
 		// Pasting rebuilds the grid, which resets its scroll box to the top.
 		// Put it back where it was so the table does not jump under the user.
 		const restoredScroll = this.containerEl.querySelector<HTMLElement>(
@@ -2111,13 +2345,97 @@ private clearSelection(): void {
 		window.open(url, "_blank");
 	}
 
+	private stopDurationTimer(): void {
+		this.runningFormulaCells.clear();
+		if (this.durationTimer === null) return;
+		window.clearInterval(this.durationTimer);
+		this.durationTimer = null;
+	}
+
+	// Edits and row changes discover formulas that use the clock; interval
+	// ticks only revisit those cells until the next structural refresh.
+	private refreshDurationCells(tick = false): void {
+		const now = Date.now();
+		const autoFit = this.columnWidthLimits()?.autoFit ?? true;
+		const candidates: HTMLElement[] = [];
+		const refresh = (cell: HTMLElement, row: number, col: number, evaluate: ReturnType<typeof compileObsidianFormula>) => {
+			if (this.editorOrigin?.row === row && this.editorOrigin.col === col) return;
+			const values = this.table.rows[row];
+			const raw = values?.[col] ?? "";
+			const result = !values || raw.trim() ? undefined : evaluate(values, now);
+			if (result?.running) {
+				if (!tick) this.runningFormulaCells.set(cell, { row, col });
+			} else if (tick) this.runningFormulaCells.delete(cell);
+			if (result?.text) {
+				const changed = (cell.dataset.formulaLink ?? cell.textContent) !== result.text;
+				if (changed) {
+					if (result.text.includes("[[") || /https?:\/\//i.test(result.text)) {
+						this.renderCell(cell, result.text);
+						cell.dataset.formulaLink = result.text;
+					} else {
+						delete cell.dataset.formulaLink;
+						cell.textContent = result.text;
+					}
+				}
+				if (!tick || changed) {
+					cell.classList.add("is-calculated-duration");
+					cell.classList.remove("is-empty");
+				}
+				if (autoFit && (changed || (!tick && result.running)) && this.manualColumnWidth(col) === undefined) candidates.push(cell);
+			} else if (cell.classList.contains("is-calculated-duration")) {
+				cell.classList.remove("is-calculated-duration");
+				delete cell.dataset.formulaLink;
+				cell.classList.toggle("is-empty", raw === "");
+				this.renderCell(cell, raw);
+			}
+		};
+		if (tick) {
+			for (const [cell, { row, col }] of this.runningFormulaCells) {
+				const evaluate = this.columnFormulas.get(col);
+				if (evaluate) refresh(cell, row, col, evaluate);
+			}
+		} else {
+			this.runningFormulaCells.clear();
+			const formulas = [...this.columnFormulas].filter(([col]) => this.shownColumns.includes(col));
+			if (formulas.length) for (const row of this.rowEls.keys()) {
+				if (this.hiddenRows.has(row)) continue;
+				for (const [col, evaluate] of formulas) {
+					const cell = this.cellByKey.get(`${row}:${col}`);
+					if (cell) refresh(cell, row, col, evaluate);
+				}
+			}
+		}
+		this.growCalculatedColumns(candidates);
+		if (!this.runningFormulaCells.size) this.stopDurationTimer();
+		else if (this.durationTimer === null) this.durationTimer = window.setInterval(() => this.refreshDurationCells(true), 1000);
+	}
+
+	private growCalculatedColumns(cells: HTMLElement[]): void {
+		if (!cells.length) return;
+		const limits = this.columnWidthLimits();
+		const widths = new Map<number, number>();
+		const range = this.containerEl.ownerDocument.createRange();
+		for (const cell of cells) {
+			if (cell.scrollWidth <= cell.clientWidth) continue;
+			const col = Number(cell.dataset.col);
+			const style = window.getComputedStyle(cell);
+			const margin = Number.parseFloat(style.paddingLeft) + Number.parseFloat(style.paddingRight)
+				+ Number.parseFloat(style.borderLeftWidth) + Number.parseFloat(style.borderRightWidth);
+			range.selectNodeContents(cell);
+			const width = clampColumnWidth(Math.ceil(range.getBoundingClientRect().width + margin) + CELL_BORDER_SLACK_PX, limits);
+			if (width > cell.offsetWidth) widths.set(col, Math.max(width, widths.get(col) ?? 0));
+		}
+		for (const [col, width] of widths) this.applyColumnWidth(col, width);
+	}
+
 	private renderCell(cell: HTMLElement, value: string): void {
 		if (value === "") {
 			cell.textContent = "";
 			return;
 		}
+		const type = this.columnTypes.get(Number(cell.dataset.col));
 		const lowered = value.trim().toLowerCase();
-		if (lowered === "true" || lowered === "false") {
+		if (!type && (lowered === "true" || lowered === "false")) {
 			cell.empty();
 			const checkbox = cell.createEl("input", { type: "checkbox" });
 			checkbox.className = "super-csv-editor-checkbox";
@@ -2128,14 +2446,14 @@ private clearSelection(): void {
 		// Fast path for plain cells (no wikilinks, no URLs): avoids regex
 		// allocation, segment arrays, and child element creation.
 		if (!value.includes("[[") && !value.includes("http")) {
-			cell.textContent = formatDisplayValue(value);
+			cell.textContent = type === "text" || type === "number" ? value : formatDisplayValue(value);
 			return;
 		}
 		cell.empty();
 		const linkPattern = /\[([^\]]+)\]\((https?:\/\/[^)]+)\)|(https?:\/\/[^)\s]+)/g;
 		for (const segment of splitWikilinks(value)) {
 			if (segment.kind === "text") {
-				const formatted = formatDisplayValue(segment.value);
+				const formatted = type === "text" || type === "number" ? segment.value : formatDisplayValue(segment.value);
 				if (!formatted.includes("http")) {
 					cell.appendText(formatted);
 					continue;
@@ -2195,6 +2513,7 @@ private clearSelection(): void {
 	}
 
 	// ── Column widths ──────────────────────────────────────────────────────
+	private readonly autoFitTextCache = new AutoFitTextCache();
 
 	/** Size against the full filtered result, including virtual rows outside the viewport. */
 	private tableForAutoFit(): CsvTable {
@@ -2225,65 +2544,119 @@ private clearSelection(): void {
 	 * table-layout: fixed a probe cell reports the whole available width instead
 	 * of its content, which is what silently clipped long titles.
 	 */
+	private createColumnHeading(cell: HTMLElement, text: string, glyph?: string) {
+		const heading = cell.createSpan({ cls: "super-csv-editor-column-heading" });
+		const icon = heading.createSpan({ cls: "super-csv-editor-column-heading-icon", attr: { "aria-hidden": "true" } });
+		if (glyph) setIcon(icon, glyph);
+		const label = heading.createSpan({ cls: "super-csv-editor-column-heading-label", text });
+		return { heading, icon, label };
+	}
+	private columnWidthLimits(): Partial<ColumnWidthLimits> | undefined {
+		const defaults = this.host.getColumnWidthLimits?.();
+		const view = this.savedView;
+		if (view?.minColumnWidth === undefined && view?.maxColumnWidth === undefined) return defaults;
+		const min = view.minColumnWidth ?? defaults?.min ?? MIN_COLUMN_WIDTH;
+		const max = view.maxColumnWidth ?? defaults?.max ?? 0;
+		return { ...defaults, min: max > 0 ? Math.min(min, max) : min, max };
+	}
+
+	private stretchedColumn(): number | undefined {
+		if (!this.fillSlack || this.showAddButtons || this.containerEl.hasClass("super-csv-editor-embed")) return undefined;
+		for (let index = this.shownColumns.length - 1; index >= 0; index--) {
+			const col = this.shownColumns[index]!;
+			if (!this.columnButtons.has(col)) return col;
+		}
+		return undefined;
+	}
+
+	private gutterWidth(): number {
+		return this.savedView?.hideRowNumbers ? 0 : GUTTER_WIDTH_PX;
+	}
+
 	private applyWidths(table: HTMLElement): void {
 		const group = table.querySelector("colgroup") ?? table.createEl("colgroup");
 		group.empty();
 		// The row-number gutter is the FIRST <col>, because its cells are the
 		// first cell of every row. Without a matching <col> every data column
 		// would shift one band left under table-layout: fixed.
-		group.createEl("col").style.width = `${GUTTER_WIDTH_PX}px`;
+		const gutter = this.gutterWidth();
+		if (gutter) group.createEl("col").style.width = `${gutter}px`;
 
-		const limits = this.host.getColumnWidthLimits?.();
+		const limits = this.columnWidthLimits();
 		const autoFit = limits?.autoFit ?? true;
+		const stretch = this.stretchedColumn();
+		let minimumWidth = gutter;
+		const sizeColumn = (col: number, desiredWidth: number) => {
+			const width = clampColumnWidth(desiredWidth, limits);
+			const column = group.createEl("col", { attr: { "data-col": String(col) } });
+			column.style.width = `${width}px`;
+			if (col === stretch) column.setAttribute("data-fill-remaining", "");
+			minimumWidth += width;
+		};
 
 		if (!autoFit) {
 			for (const col of this.shownColumns) {
-				const manual = this.manualWidths[col];
-				group.createEl("col", { attr: { "data-col": String(col) } }).style.width = `${clampColumnWidth(
-					manual ?? DEFAULT_COLUMN_WIDTH,
-					limits,
-				)}px`;
+				sizeColumn(col, this.manualColumnWidth(col) ?? DEFAULT_COLUMN_WIDTH);
 			}
 		} else {
-			const widest = widestTextsByColumn(this.tableForAutoFit());
+			const tableForAutoFit = this.tableForAutoFit();
+			const widest = widestTextsByColumn(tableForAutoFit, this.autoFitTextCache);
+			const now = Date.now();
+			const calculated = new Map<number, string>();
+			for (const [col, evaluate] of this.columnFormulas) {
+				if (!this.shownColumns.includes(col) || this.manualColumnWidth(col) !== undefined) continue;
+				let bestWidth = 0;
+				for (const row of tableForAutoFit.rows) {
+					if (row[col]?.trim()) continue;
+					const value = evaluate(row, now).text;
+					const width = cellDisplayWidth(value);
+					if (width <= bestWidth) continue;
+					bestWidth = width;
+					calculated.set(col, value);
+				}
+			}
 			const host = this.containerEl.createDiv({ cls: "super-csv-editor-measure" });
-			const probeCell = host
-				.createEl("table", { cls: "super-csv-editor-grid" })
-				.createEl("tbody")
-				.createEl("tr")
+			const probeTable = host.createEl("table", { cls: "super-csv-editor-grid" });
+			const headerProbe = probeTable.createEl("thead").createEl("tr", { cls: "super-csv-editor-row is-header" })
+				.createEl("th", { cls: "super-csv-editor-cell is-header-cell" });
+			const { heading, icon, label } = this.createColumnHeading(headerProbe, "");
+			const headingExtra = icon.getBoundingClientRect().width + (Number.parseFloat(window.getComputedStyle(heading).columnGap) || 0);
+			const dataProbe = probeTable.createEl("tbody").createEl("tr")
 				.createEl("td", { cls: "super-csv-editor-cell" });
 			const range = document.createRange();
-			// Padding and borders are read once from the probe cell so the stylesheet
-			// stays the single source of truth without recomputing style per column.
-			const cs = window.getComputedStyle(probeCell);
-			const chrome =
-				Number.parseFloat(cs.paddingLeft) +
-				Number.parseFloat(cs.paddingRight) +
-				Number.parseFloat(cs.borderLeftWidth) +
-				Number.parseFloat(cs.borderRightWidth);
-
+			const measure = (cell: HTMLElement, content = cell) => {
+				const style = window.getComputedStyle(cell);
+				const chrome = Number.parseFloat(style.paddingLeft) + Number.parseFloat(style.paddingRight)
+					+ Number.parseFloat(style.borderLeftWidth) + Number.parseFloat(style.borderRightWidth);
+				return (text: string): number => {
+					content.setText(text || " ");
+					range.selectNodeContents(content);
+					return range.getBoundingClientRect().width + chrome;
+				};
+			};
+			const measureHeader = measure(headerProbe, label);
+			const measureData = measure(dataProbe);
 			for (const col of this.shownColumns) {
-				probeCell.setText(widest[col] || " ");
-				range.selectNodeContents(probeCell);
-				const textWidth = range.getBoundingClientRect().width;
+				const reference = this.displayedColumns[col];
+				const title = reference && !this.hiddenColumnTitles.has(viewColumnKey(reference)) ? stripInvisible(reference.header) : "";
+				const headerWidth = measureHeader(title) + headingExtra;
+				const dataWidth = Math.max(measureData(widest[col] ?? ""), measureData(calculated.get(col) ?? ""));
 
 				// A <col> width is border-box, so the cell ends up one border short of
 				// text+chrome: the neighbouring cell's border eats the last pixel. One
 				// extra pixel per side clears it, which is invisible next to the
 				// alternative of a clipped last character.
-				const manual = this.manualWidths[col];
-				const needed = Math.ceil(textWidth) + chrome + CELL_BORDER_SLACK_PX;
-				group.createEl("col", { attr: { "data-col": String(col) } }).style.width = `${clampColumnWidth(manual ?? needed, limits)}px`;
+				const manual = this.manualColumnWidth(col);
+				const needed = Math.ceil(Math.max(headerWidth, dataWidth)) + CELL_BORDER_SLACK_PX;
+				sizeColumn(col, manual ?? needed);
 			}
 
 			host.remove();
 		}
 
-		// The ghost column is a real, empty slot immediately after the last data
-		// column: the "+" lives in it, so the control hugs the last column the way
-		// "+ New row" hugs the last row.
-		group.createEl("col").style.width = `${GHOST_COLUMN_WIDTH}px`;
-		if (this.fillSlack) {
+		if (this.showAddButtons) group.createEl("col").style.width = `${GHOST_COLUMN_WIDTH}px`;
+		if (stretch !== undefined) table.setCssProps({ "min-width": `${minimumWidth}px` });
+		else if (this.fillSlack) {
 			group.createEl("col");
 		}
 	}
@@ -2427,10 +2800,34 @@ private clearSelection(): void {
 		return `.super-csv-editor-grid colgroup col[data-col="${col}"]`;
 	}
 
+	private buttonWidthKey(col: number): string | undefined {
+		const button = this.columnButtons.get(col);
+		return button ? JSON.stringify([this.savedView?.name, viewColumnKey(button.column)]) : undefined;
+	}
+
+	private manualColumnWidth(col: number): number | undefined {
+		const key = this.buttonWidthKey(col);
+		if (key) return this.buttonWidths.get(key);
+		return this.displayedColumns[col]?.virtual ? undefined : this.manualWidths[col];
+	}
+
 	private setColumnWidth(col: number, width: number): void {
-		this.manualWidths = { ...this.manualWidths, [col]: width };
+		const key = this.buttonWidthKey(col);
+		if (key) this.buttonWidths.set(key, width);
+		else this.manualWidths = { ...this.manualWidths, [col]: width };
+		this.applyColumnWidth(col, width);
+	}
+
+	private applyColumnWidth(col: number, width: number): void {
 		const el = this.containerEl.querySelector<HTMLElement>(this.colSelector(col));
-		if (el) el.style.width = `${width}px`;
+		if (el) {
+			el.style.width = `${width}px`;
+			const table = el.closest("table");
+			if (table && this.stretchedColumn() !== undefined) {
+				const total = Array.from(table.querySelectorAll<HTMLTableColElement>("colgroup col")).reduce((sum, column) => sum + (Number.parseFloat(column.style.width) || 0), 0);
+				table.setCssProps({ "min-width": `${total}px` });
+			}
+		}
 		// A live drag changes the width of a column BEFORE the ghost, and the
 		// slack filler absorbs the difference, so the table's total width does
 		// not change and no ResizeObserver fires. Without this the "+" stays put
@@ -2486,7 +2883,7 @@ private clearSelection(): void {
 			}
 			const over = document.elementFromPoint(move.clientX, move.clientY);
 			const targetCell = over?.closest<HTMLElement>("th[data-col]");
-			if (targetCell) {
+			if (targetCell && this.editableColumns.includes(Number(targetCell.dataset.col))) {
 				indicator = targetCell.createDiv({
 					cls: "super-csv-editor-col-drop-indicator",
 				});
@@ -2504,7 +2901,7 @@ private clearSelection(): void {
 			// reorder does not also select the column.
 			this.wasColumnDragged = wasDragging;
 			if (!wasDragging) return;
-			if (!Number.isFinite(toCol) || toCol === col) return;
+			if (toCol === col || !this.editableColumns.includes(toCol)) return;
 			this.moveColumnLive(col, toCol);
 		};
 
@@ -2551,41 +2948,37 @@ private clearSelection(): void {
 
 		let startX = 0;
 		let startWidth = 0;
+		let pointerId: number | undefined;
 
-		handle.addEventListener("mousedown", (event) => {
-			if (event.button !== 0) return;
+		handle.addEventListener("pointerdown", event => {
+			if (event.button !== 0 || pointerId !== undefined) return;
 			event.preventDefault();
 			event.stopPropagation();
+			handle.setPointerCapture(event.pointerId);
+			pointerId = event.pointerId;
+			handle.addClass("is-dragging");
 			const current = this.containerEl.querySelector<HTMLElement>(this.colSelector(col));
 			startX = event.clientX;
-			startWidth = Number.parseFloat(current?.style.width ?? "") || MIN_COLUMN_WIDTH;
+			startWidth = this.stretchedColumn() === col ? cell.getBoundingClientRect().width : Number.parseFloat(current?.style.width ?? "") || MIN_COLUMN_WIDTH;
+		});
 
-			const onMove = (move: MouseEvent): void => {
-				this.setColumnWidth(
-					col,
-					resizeWidth(
-						startWidth,
-						move.clientX - startX,
-						this.host.getColumnWidthLimits?.(),
-					),
-				);
-			};
-			const onUp = (): void => {
-				window.removeEventListener("mousemove", onMove);
-				window.removeEventListener("mouseup", onUp);
-				document.body.classList.remove("super-csv-editor-resizing");
-			};
-			document.body.classList.add("super-csv-editor-resizing");
-			window.addEventListener("mousemove", onMove);
-			window.addEventListener("mouseup", onUp);
+		handle.addEventListener("pointermove", event => {
+			if (event.pointerId !== pointerId) return;
+			this.setColumnWidth(col, resizeWidth(startWidth, event.clientX - startX, this.columnWidthLimits()));
+		});
+
+		handle.addEventListener("lostpointercapture", event => {
+			if (event.pointerId !== pointerId) return;
+			pointerId = undefined;
+			handle.removeClass("is-dragging");
 		});
 
 		handle.addEventListener("dblclick", (event) => {
 			// Reset to auto: drop the manual override and re-render the widths.
 			event.stopPropagation();
-			const next = { ...this.manualWidths };
-			delete next[col];
-			this.manualWidths = next;
+			const key = this.buttonWidthKey(col);
+			if (key) this.buttonWidths.delete(key);
+			else delete this.manualWidths[col];
 			this.render(this.showStatus);
 		});
 	}
@@ -2593,7 +2986,7 @@ private clearSelection(): void {
 	// ── Keyboard on the grid ───────────────────────────────────────────────
 
 	private onGridKeydown = (event: KeyboardEvent): void => {
-		if (this.editor || (this.hiddenColumns.size && !this.shownColumns.length)) return;
+		if (this.editor || this.host.getUnavailableMessage?.(this.table) || (this.hiddenColumns.size && !this.editableColumns.length)) return;
 		if (!this.containerEl.contains(document.activeElement)) return;
 		const target = event.target as HTMLElement | null;
 		if (target?.closest(EDITOR_SELECTOR)) return;
@@ -2607,6 +3000,7 @@ private clearSelection(): void {
 		// Consuming keys here is harmless in the standalone view, where nothing
 		// above the grid listens for them.
 		event.stopPropagation();
+		if (target?.closest(".super-csv-editor-row-action")) return;
 
 		const ctrl = event.ctrlKey || event.metaKey;
 
@@ -2670,8 +3064,8 @@ private clearSelection(): void {
 	const focusedValue = (this.table.rows[this.focus.row]?.[this.focus.col] ?? "")
 		.trim()
 		.toLowerCase();
-	const isBooleanCell =
-		focusedValue === "true" || focusedValue === "false";
+	const isBooleanCell = !this.columnTypes.has(this.focus.col) &&
+		(focusedValue === "true" || focusedValue === "false");
 	if (!this.hiddenRows.has(this.focus.row) && isBooleanCell && (event.key === "Enter" || event.key === " ")) {
 		event.preventDefault();
 		const next = focusedValue === "true" ? "false" : "true";
@@ -2679,8 +3073,11 @@ private clearSelection(): void {
 		this.table = setCell(this.table, this.focus.row, this.focus.col, next);
 		this.dirty = true;
 		const cell = this.cellByKey.get(`${this.focus.row}:${this.focus.col}`);
-		if (this.filterQuery.trim() || this.embedSort) this.render(this.showStatus);
-		else if (cell) this.renderCell(cell, next);
+		if (this.isFiltered() || this.hasViewOrder()) this.render(this.showStatus);
+		else {
+			if (cell) this.renderCell(cell, next);
+			this.refreshDurationCells();
+		}
 		this.host.onChange();
 		this.updateStatus();
 		return;
@@ -2781,6 +3178,7 @@ private clearSelection(): void {
 
 	private updateStatus(): void {
 		if (!this.statusEl) return;
+		this.statusEl.removeClass("is-feedback");
 		const ragged = this.table.raggedRows.length;
 		const count = this.getSelectedCells().length;
 		this.statusEl.setText(
@@ -2797,28 +3195,25 @@ private clearSelection(): void {
 		);
 	}
 
-	private promptRenameColumn(col: number): void {
+	promptRenameColumn(col: number): void {
 		new RenameColumnModal(this.app, this.table.headers[col] ?? "", (name) => {
-			this.mutate((t) => renameColumn(t, col, name));
+			this.renameColumn(col, name);
 		}).open();
+	}
+
+	renameColumn(col: number, name: string): void {
+		if (col < 0 || col >= columnCount(this.table) || (this.table.headers[col] ?? "") === name) return;
+		this.mutate(table => renameColumn(table, col, name));
 	}
 
 	// ── Actions used by commands ───────────────────────────────────────────
 
 	addRow(): void {
-		const at = this.focus.row + 1;
-		this.mutate((t) => insertRow(t, at), {
-			row: Math.min(at, Math.max(this.table.rows.length - 1, 0)),
-			col: this.focus.col,
-		});
+		this.insertRowAt(Math.min(this.focus.row + 1, this.table.rows.length));
 	}
 
 	addRowAbove(): void {
-		const at = this.focus.row;
-		this.mutate((t) => insertRow(t, at), {
-			row: at,
-			col: this.focus.col,
-		});
+		this.insertRowAt(this.focus.row);
 	}
 
 	fillSelection(direction: "down" | "right"): void {
@@ -2851,7 +3246,7 @@ private clearSelection(): void {
 				focus: { row: shown[0] ?? 0, col: cols - 1 },
 				extras,
 			};
-			this.focus = { row: shown[0] ?? 0, col: this.shownColumns[0] ?? 0 };
+			this.focus = { row: shown[0] ?? 0, col: this.editableColumns[0] ?? 0 };
 			this.paint();
 			return;
 		}
@@ -2860,7 +3255,7 @@ private clearSelection(): void {
 			focus: { row: rows - 1, col: cols - 1 },
 			extras: [],
 		};
-		this.focus = { row: rows - 1, col: this.shownColumns[this.shownColumns.length - 1] ?? 0 };
+		this.focus = { row: rows - 1, col: this.editableColumns.at(-1) ?? 0 };
 		this.paint();
 	}
 
@@ -2877,7 +3272,7 @@ private clearSelection(): void {
 	selectRow(row: number, additive = false): void {
 		const cols = columnCount(this.table);
 		if (cols === 0) return;
-		const first = { row, col: this.shownColumns[0] ?? 0 };
+		const first = { row, col: this.editableColumns[0] ?? 0 };
 		const last = { row, col: cols - 1 };
 		if (additive && this.selection) {
 			const band = rangeBetween(first, last);
@@ -2934,12 +3329,36 @@ private clearSelection(): void {
 		this.paint();
 	}
 
+	private runRowButton(row: number, col: number): void {
+		const fileRow = this.table.fileRows?.[row] ?? row;
+		this.commitPendingEdit();
+		const index = this.table.fileRows?.indexOf(fileRow) ?? fileRow;
+		const values = this.table.rows[index];
+		const action = this.rowButtonActions.get(col);
+		if (!values || !action) return;
+		let updates: ReturnType<typeof action.evaluate>;
+		try {
+			updates = action.evaluate(values, Date.now()).filter(({ col, value }) => (values[col] ?? "") !== value);
+		} catch (error) {
+			new Notice(error instanceof Error ? error.message : String(error));
+			return;
+		}
+		if (!updates.length) return;
+		this.mutate(table => {
+			const next = clone(table);
+			for (const { col, value } of updates) setCellInPlace(next, index, col, value);
+			return reindexRagged(next, next.headers.length);
+		});
+		this.containerEl.focus({ preventScroll: true });
+	}
+
+	private duplicateRow(row: number): void {
+		if (!this.table.rows[row]) return;
+		this.mutate(table => duplicateRow(table, row), { row: row + 1, col: this.focus.col });
+	}
+
 	removeRow(): void {
-		const selected = this.getSelectedCells();
-		const rows =
-			selected.length > 0
-				? [...new Set(selected.map((c) => c.row))]
-				: [this.focus.row];
+		const rows = [...new Set(this.getSelectedCells().map(cell => cell.row))];
 		if (rows.length === 0) return;
 		this.mutate((t) => deleteRows(t, rows), this.focus);
 	}
@@ -2971,8 +3390,31 @@ private clearSelection(): void {
 	}
 
 	addRowAtEnd(): void {
-		const at = this.table.rows.length;
-		this.mutate((t) => insertRow(t, at), { row: at, col: this.focus.col });
+		this.insertRowAt(this.table.rows.length);
+	}
+
+	addRowAtStart(): void {
+		// A sorted view can display the first CSV record anywhere in the grid.
+		this.insertRowAt(Math.max(0, this.table.fileRows?.indexOf(0) ?? 0));
+	}
+
+	private insertRowAt(at: number): void {
+		this.mutate((t) => {
+			const next = insertRow(t, at);
+			const fill = (group: FilterGroup) => {
+				if (group.mode !== "all") return;
+				for (const item of group.items) {
+					if ("items" in item) fill(item);
+					else if (item.operator === "is" && item.column !== undefined && item.value !== undefined) {
+						const col = viewColumn(t.headers, item.column);
+						const value = resolveFilterValue(item.value, this.viewFilterSourcePath);
+						if (col >= 0 && value !== undefined) setCellInPlace(next, at, col, value);
+					}
+				}
+			};
+			this.rowFilters.forEach(fill);
+			return next;
+		}, { row: at, col: this.focus.col });
 	}
 
 	addColumnAtEnd(): void {
@@ -2980,21 +3422,20 @@ private clearSelection(): void {
 		this.mutate((t) => insertColumn(t, at, "New column"), { row: this.focus.row, col: at });
 	}
 
-	removeColumn(): void {
-		const selected = this.getSelectedCells();
-		const cols =
-			selected.length > 0
-				? [...new Set(selected.map((c) => c.col))]
-				: [this.focus.col];
+	removeColumn(headerColumn?: number): void {
+		const selected = new Set(this.getSelectedCells().map(cell => cell.col));
+		const cols = headerColumn !== undefined && !selected.has(headerColumn) ? [headerColumn] : [...selected];
 		if (cols.length === 0) return;
 		this.mutate((t) => deleteColumns(t, cols), this.focus);
 	}
 
 	moveRowUp(): void {
+		if (this.hasViewOrder() || this.hiddenRows.has(this.focus.row) || this.hiddenRows.has(this.focus.row - 1)) return;
 		this.mutate((t) => moveRow(t, this.focus.row, this.focus.row - 1), this.focus);
 	}
 
 	moveRowDown(): void {
+		if (this.hasViewOrder() || this.hiddenRows.has(this.focus.row) || this.hiddenRows.has(this.focus.row + 1)) return;
 		this.mutate((t) => moveRow(t, this.focus.row, this.focus.row + 1), this.focus);
 	}
 

@@ -67,9 +67,16 @@ const check = (name, ok, detail) => {
 			const { grid } = window.__mk("TITLE,START\na,1\nb,2\n");
 			grid.deselect();
 			let threw = null;
-			try { grid.removeRow(); } catch (e) { threw = String(e && e.message); }
+			try { grid.removeRow(); grid.removeColumn(); } catch (e) { threw = String(e && e.message); }
 			res.noSelThrew = threw;
 			res.noSelAfter = titles(grid);
+			res.noSelHeaders = grid.getTable().headers;
+		}
+
+		{
+			const { grid } = window.__mk("TITLE,START\n");
+			grid.removeColumn(1);
+			res.emptyGridHeaders = grid.getTable().headers;
 		}
 
 		return res;
@@ -84,7 +91,8 @@ const check = (name, ok, detail) => {
 	check("two columns deleted leaves the third",
 		out.colsAfter.every((r) => r === "x" || r === "y" || r === "z"), JSON.stringify(out.colsAfter));
 	check("delete with no selection does not throw", out.noSelThrew === null, String(out.noSelThrew));
-	check("delete with no selection is a no-op", out.noSelAfter.join(",") === "a,b", out.noSelAfter.join(","));
+	check("delete with no selection is a no-op", out.noSelAfter.join(",") === "a,b" && out.noSelHeaders.join(",") === "TITLE,START", out.noSelAfter.join(","));
+	check("a header action can delete its column on an empty sheet", out.emptyGridHeaders.join(",") === "TITLE", out.emptyGridHeaders.join(","));
 
 	console.log(fail === 0 ? "\nALL PASS" : "\n" + fail + " FAILED");
 	process.exit(fail === 0 ? 0 : 1);

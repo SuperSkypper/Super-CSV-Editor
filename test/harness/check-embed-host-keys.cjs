@@ -52,7 +52,7 @@ const check = (name, ok, detail) => {
 				onChange() {},
 				getViewData() { return ""; },
 			});
-			grid.loadText("Name,Note\nalpha,hello\nbeta,world\n", ",", true, null, false);
+			grid.loadText("Name,Note\nalpha,hello\nbeta,world\n", ",");
 			grid.mount();
 			return container;
 		};

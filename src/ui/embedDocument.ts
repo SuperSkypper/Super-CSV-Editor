@@ -1,15 +1,11 @@
 import type { TFile } from "obsidian";
 import { parseCsv, stringifyCsv, type CsvTable } from "../parser/csv.ts";
 import { detectDelimiter } from "../parser/detect.ts";
-import { reorderRows, sortedRowIndexes } from "../parser/table.ts";
-import type { EmbedSort } from "./embedParams.ts";
-import { stripInvisible } from "./format.ts";
 
 export class EmbedDocument {
 	readonly delimiter: string;
 	readonly baseline: string;
-	private readonly table: CsvTable;
-	private lastSort?: { column: number; direction: string; table: CsvTable };
+	readonly table: CsvTable;
 
 	readonly text: string;
 
@@ -19,19 +15,6 @@ export class EmbedDocument {
 		this.table = parseCsv(text, this.delimiter);
 		const normalized = stringifyCsv(this.table, this.delimiter);
 		this.baseline = normalized === text ? text : normalized;
-	}
-
-	tableFor(sort?: EmbedSort): CsvTable {
-		if (!sort) return this.table;
-		const key = sort.column.toLowerCase();
-		const col = this.table.headers.findIndex(header => stripInvisible(header).trim().toLowerCase() === key);
-		if (col < 0) return this.table;
-		if (this.lastSort?.column === col && this.lastSort.direction === sort.direction) return this.lastSort.table;
-		const fileRows = this.table.rows.map((_, index) => index);
-		const order = sortedRowIndexes(this.table, col, sort.direction);
-		const table = reorderRows({ ...this.table, fileRows }, order);
-		this.lastSort = { column: col, direction: sort.direction, table };
-		return table;
 	}
 }
 

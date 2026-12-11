@@ -84,7 +84,7 @@ const check = (name, ok, detail) => {
 			getViewData() { return ref.current ? ref.current.getViewData() : ""; },
 		});
 		ref.current = grid;
-		grid.loadText("A,B\n1,2\n3,4\n", ",", true, null, true);
+		grid.loadText("A,B\n1,2\n3,4\n", ",", { showAddButtons: true });
 		grid.mount();
 
 		const dataCell = (row, col) =>

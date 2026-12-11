@@ -1,47 +1,77 @@
 import {
-	FileView,
+	EditableFileView,
 	Menu,
 	Notice,
 	Scope,
 	TFile,
 	setIcon,
+	type ViewStateResult,
 	type WorkspaceLeaf,
 } from "obsidian";
 import { isCsvPath, csvGuardMessage, CSV_EXTENSION } from "./guard.ts";
-import { newPathAfterRename } from "./fileRename.ts";
 import { GridController, CSV_VIEW_TYPE } from "./grid.ts";
 import { LinksPanel } from "./linksPanel.ts";
-import type { CsvTable } from "../parser/csv.ts";
+import { columnCount, parseCsv, writeCsvViews, type CsvTable } from "../parser/csv.ts";
+import { detectDelimiter } from "../parser/detect.ts";
+import { availableViewName, configuredViews, csvViewFragment, displayedViewColumns, findNamedView, INITIAL_VIEW_NAME, ORIGINAL_VIEW_NAME, orderedViewColumnIndexes, savedViewFilter, viewColumn, viewColumnKey, viewColumns, viewColumnTypes, viewGroups, viewGroupSettings, viewSorts, viewSortSettings, viewWithSharedColumns, type SharedVirtualColumn, type VirtualColumnContents, type ButtonOptions, type SavedCsvView, type ViewColumnReference, type ViewColumnType, type ViewOrderRule } from "../parser/savedViews.ts";
+import type { FilterGroup } from "../parser/viewFilters.ts";
+import { columnLabel, columnPresentation } from "./columnPresentation.ts";
+import { mountOrderingControls, type OrderingKind } from "./viewOrdering.ts";
+import { wirePropertyReorder } from "./propertyReorder.ts";
+import { mountViewFilters } from "./viewFilterMenu.ts";
+import { compileObsidianFormula } from "./obsidianFormula.ts";
+import { mountPropertyAutosave } from "./propertyAutosave.ts";
+import { compileRowButton } from "./rowButton.ts";
+import { createFormulaInput } from "./formulaInput.ts";
+import { mountButtonEditor } from "./viewButtonEditor.ts";
+import { BUTTON_ICON, FORMULA_ICON, formulaSources, namedFormulaSources } from "./logDuration.ts";
 import type SuperCsvEditorPlugin from "../main.ts";
 
 export { CSV_VIEW_TYPE };
 
-/**
- * `FileManager.promptForFileRename` is what every core "Rename" menu item
- * calls, but it is missing from the public typings. This is the same call the
- * markdown view's own file menu makes.
- */
-function promptForFileRename(fileManager: unknown, file: TFile): void {
-	(fileManager as { promptForFileRename?(file: TFile): void }).promptForFileRename?.(file);
+const ORIGINAL_VIEW = Symbol("Original");
+type ViewSelection = string | typeof ORIGINAL_VIEW;
+
+interface PendingViewState {
+	file: unknown;
+	selection?: ViewSelection;
+	fragment?: string;
+	sourcePath?: string;
+}
+
+function savedViewLabel(name: string): string {
+	return name.toLowerCase() === ORIGINAL_VIEW_NAME.toLowerCase() ? `${name} (saved view)` : name;
 }
 
 /**
- * Extends FileView (not ItemView) so Obsidian can hand a .csv file to this view
- * through the standard file protocol. An ItemView has no such contract, which
- * is why opening a CSV used to fall through to the OS handler.
+ * Uses Obsidian's editable file view for the file lifecycle and header rename.
  *
  * The view holds no grid logic: it owns a leaf, delegates everything to a
  * `GridController`, and bridges Obsidian's file protocol to the plugin's save
  * queue. `CsvEmbedComponent` mounts the very same controller, which is why an
  * embedded CSV edits, sorts, clips and links exactly like the opened file.
  */
-export class CsvView extends FileView {
+export class CsvView extends EditableFileView {
 	private grid: GridController | null = null;
 	private gridHost: HTMLElement | null = null;
 	private linksPanel: LinksPanel | null = null;
-	/** The editable file title shown above the grid, like a note's inline title. */
-	private inlineTitleEl: HTMLElement | null = null;
 	private headerMenuWired = false;
+	private activeViewName: ViewSelection = "";
+	private pendingViewState?: PendingViewState;
+	private viewFilterSourcePath?: string;
+	private viewNameEl: HTMLElement | null = null;
+	private viewPicker: HTMLDetailsElement | null = null;
+	private openOrderingMenu: HTMLDetailsElement | null = null;
+	private propertiesMenu: HTMLDetailsElement | null = null;
+	private editButtonProperty?: (col: number) => void;
+	private sortButton: HTMLElement | null = null;
+	private filterMenu: HTMLDetailsElement | null = null;
+	private viewList: HTMLElement | null = null;
+	private viewSearch: HTMLInputElement | null = null;
+	private viewConfiguration: HTMLElement | null = null;
+	private originalViewButton: HTMLButtonElement | null = null;
+	private viewCount: HTMLElement | null = null;
+	private rowCountMenu: HTMLDetailsElement | null = null;
 	/** The Bases-style Search toolbar button and the row it reveals. */
 	private searchButtonEl: HTMLElement | null = null;
 	private searchRowEl: HTMLElement | null = null;
@@ -76,6 +106,74 @@ export class CsvView extends FileView {
 		return CSV_VIEW_TYPE;
 	}
 
+	override getDisplayText(): string {
+		return this.file?.name ?? "CSV";
+	}
+
+	override getIcon(): string {
+		return "table";
+	}
+
+	override getState(): Record<string, unknown> {
+		const state = super.getState();
+		const pending = this.pendingViewState;
+		const selection = pending && pending.file === state.file ? pending.selection : this.activeViewName;
+		// Null identifies the built-in Original, even if an older CSV has a named view called Original.
+		const sourcePath = pending && pending.file === state.file ? pending.sourcePath : this.viewFilterSourcePath;
+		if (!state.file) return state;
+		return {
+			...state,
+			...(selection && { csvView: selection === ORIGINAL_VIEW ? null : selection }),
+			...(sourcePath && { csvSourcePath: sourcePath }),
+		};
+	}
+
+	override async setState(state: unknown, result: ViewStateResult): Promise<void> {
+		const saved = state && typeof state === "object" ? state as { file?: unknown; csvView?: unknown; csvViewFragment?: unknown; csvSourcePath?: unknown } : {};
+		const pending: PendingViewState = {
+			file: saved.file,
+			selection: saved.csvView === null ? ORIGINAL_VIEW : typeof saved.csvView === "string" ? saved.csvView : undefined,
+			fragment: typeof saved.csvViewFragment === "string" ? saved.csvViewFragment : undefined,
+			sourcePath: typeof saved.csvSourcePath === "string" ? saved.csvSourcePath : undefined,
+		};
+		const previousFile = this.file;
+		this.pendingViewState = pending;
+		try {
+			await super.setState(saved, result);
+			// FileView does not call onLoadFile when restoring a different view of the same file.
+			if (this.pendingViewState === pending && this.file && this.file === previousFile && this.file.path === pending.file && (pending.fragment || pending.selection !== undefined)) {
+				const selection = this.resolveViewSelection(pending);
+				if (selection !== this.activeViewName || pending.sourcePath !== this.viewFilterSourcePath) {
+					this.viewFilterSourcePath = pending.sourcePath;
+					this.activateView(selection);
+					if (pending.fragment) this.app.workspace.requestSaveLayout();
+				}
+			}
+		} finally {
+			if (this.pendingViewState === pending) this.pendingViewState = undefined;
+		}
+	}
+
+	override setEphemeralState(state: unknown): void {
+		super.setEphemeralState(state);
+		const subpath = state && typeof state === "object" && "subpath" in state ? state.subpath : undefined;
+		if (typeof subpath !== "string" || !this.file || !this.grid) return;
+		const fragment = csvViewFragment(subpath);
+		if (!fragment) return;
+		this.viewFilterSourcePath = undefined;
+		this.activateView(this.resolveViewSelection({ file: this.file.path, fragment }));
+		this.app.workspace.requestSaveLayout();
+	}
+
+	private resolveViewSelection(pending?: PendingViewState): ViewSelection {
+		if (!pending?.fragment) return pending?.selection ?? "";
+		const named = findNamedView(this.getViews(), pending.fragment);
+		if (named) return named.name;
+		if (pending.fragment.toLowerCase() === ORIGINAL_VIEW_NAME.toLowerCase()) return ORIGINAL_VIEW;
+		new Notice(`View “${pending.fragment}” was not found in ${this.getDisplayText()}.`);
+		return "";
+	}
+
 	getViewData(): string {
 		return this.grid?.getViewData() ?? "";
 	}
@@ -98,7 +196,8 @@ export class CsvView extends FileView {
 			new Notice(csvGuardMessage(file.path));
 			this.file = null;
 			this.grid?.reset();
-			this.updateInlineTitle();
+			this.activeViewName = "";
+			this.syncSavedViews();
 			return;
 		}
 
@@ -107,59 +206,38 @@ export class CsvView extends FileView {
 		if (!grid) return;
 		grid.file = file;
 		const text = await this.app.vault.read(file);
+		if (this.grid !== grid || this.file !== file) return;
 		grid.loadText(text, this.plugin.settings.delimiter);
+		if (this.viewPicker) this.viewPicker.open = false;
+		if (this.rowCountMenu) this.rowCountMenu.open = false;
+		if (this.openOrderingMenu) this.openOrderingMenu.open = false;
+		if (this.propertiesMenu) this.propertiesMenu.open = false;
+		if (this.filterMenu) this.filterMenu.open = false;
+		const pending = this.pendingViewState?.file === file.path ? this.pendingViewState : undefined;
+		this.viewFilterSourcePath = pending?.sourcePath;
+		this.activeViewName = this.resolveViewSelection(pending);
+		this.syncSavedViews();
 		// The grid drops any filter on load, so the box must forget its query
 		// too or the two would disagree.
 		this.resetSearch();
 		this.linksPanel?.setFile(file.path);
-		// onOpen runs BEFORE a file is assigned, so the title it built was
-		// empty; without this the name only appeared once the title was focused
-		// and blurred again.
-		this.updateInlineTitle();
 	}
 
 	async onUnloadFile(file: TFile): Promise<void> {
 		// A refused file has no table worth writing; saving here is what used to
 		// flatten a note into CSV on the way out.
 		if (!isCsvPath(file.path)) return;
+		this.commitPendingEdit();
 		await this.plugin.saveView(this);
 	}
 
-	/**
-	 * Fills the menu Obsidian shows for this leaf — the tab's context menu and
-	 * the pane's "more options" button both end up here.
-	 *
-	 * A custom file view does NOT inherit the file actions Obsidian gives its
-	 * own views, so without this the CSV's menu offered only "Close". The two
-	 * items and the `file-menu` trigger below are exactly what the markdown
-	 * view contributes, which is what makes "Rename", "Delete file", "Copy
-	 * path", "Show in system explorer" and the rest appear here as well.
-	 */
-	onPaneMenu(menu: Menu, source: string): void {
-		super.onPaneMenu(menu, source);
-		const file = this.file;
-		if (!file) return;
-		menu.addItem((item) =>
-			item
-				.setSection("action")
-				.setTitle("Rename")
-				.setIcon("lucide-edit-3")
-				.onClick(() => promptForFileRename(this.app.fileManager, file)),
-		);
-		menu.addItem((item) =>
-			item
-				.setSection("danger")
-				.setTitle("Delete file")
-				.setIcon("lucide-trash-2")
-				.setWarning(true)
-				.onClick(() => void this.app.fileManager.promptForDeletion(file)),
-		);
-		this.app.workspace.trigger("file-menu", menu, file, source, this.leaf);
+	commitPendingEdit(): void {
+		this.grid?.commitPendingEdit();
 	}
 
-	async onRename(file: TFile): Promise<void> {
+	override async onRename(file: TFile): Promise<void> {
+		await super.onRename(file);
 		this.grid?.refresh();
-		this.updateInlineTitle();
 		this.linksPanel?.setFile(file.path);
 	}
 
@@ -181,8 +259,21 @@ export class CsvView extends FileView {
 	 * Adopts the text just written to disk as the saved baseline, so the grid
 	 * stops reporting "modified" and external reloads are allowed again.
 	 */
-	markSaved(text: string): void {
-		this.grid?.markSaved(text);
+	markSaved(text: string, submittedText: string): void {
+		this.grid?.markSaved(text, submittedText);
+		if (text !== submittedText) this.syncSavedViews();
+	}
+
+	setSaving(saving: boolean): void {
+		this.grid?.setSaving(saving);
+	}
+
+	getSavedDiskText(): string {
+		return this.grid?.getSavedDiskText() ?? "";
+	}
+
+	getDelimiter(): string {
+		return this.grid?.getDelimiter() ?? ",";
 	}
 
 	/**
@@ -195,25 +286,43 @@ export class CsvView extends FileView {
 		const file = this.file;
 		if (!grid || !file) return false;
 		const text = await this.app.vault.read(file);
-		return grid.reload(text);
+		if (this.file !== file || this.grid !== grid || !grid.reload(text)) return false;
+		this.syncSavedViews();
+		return true;
 	}
 
 	// ── Lifecycle ──────────────────────────────────────────────────────────
 
-	async onOpen(): Promise<void> {
+	override async onOpen(): Promise<void> {
+		await super.onOpen();
 		this.ensureGrid();
 		this.ensureSearchChrome();
 		this.registerSearchScope();
 	}
 
-	async onClose(): Promise<void> {
+	override async onClose(): Promise<void> {
+		this.setSearchScopeActive(false);
+		this.commitPendingEdit();
+		await super.onClose();
 		this.grid?.dispose();
 		this.grid = null;
 		this.linksPanel?.dispose();
 		this.linksPanel = null;
 		this.gridHost?.remove();
 		this.gridHost = null;
-		this.inlineTitleEl = null;
+		this.viewNameEl = null;
+		this.viewPicker = null;
+		this.openOrderingMenu = null;
+		this.propertiesMenu = null;
+		this.editButtonProperty = undefined;
+		this.sortButton = null;
+		this.filterMenu = null;
+		this.viewList = null;
+		this.viewSearch = null;
+		this.viewConfiguration = null;
+		this.originalViewButton = null;
+		this.viewCount = null;
+		this.rowCountMenu = null;
 		this.searchButtonEl = null;
 		this.searchRowEl = null;
 		this.searchInputEl = null;
@@ -230,14 +339,12 @@ export class CsvView extends FileView {
 		// not a child of the grid, which is the only reason it survives a
 		// keystroke — mounted inside, it would be destroyed on the first edit.
 		this.contentEl.addClass("super-csv-editor-window");
-		this.ensureInlineTitle();
-		// The search chrome sits between the title and the grid, and OUTSIDE the
+		// The search chrome sits above the grid, and OUTSIDE the
 		// grid's own container: render() empties that container on every edit,
 		// so chrome kept inside would vanish on the first keystroke.
 		this.ensureSearchChrome();
 		this.wireHeaderMenu();
 		this.gridHost = this.contentEl.createDiv({ cls: "super-csv-editor-window-main" });
-		this.linksPanel = new LinksPanel(this.app, this.contentEl);
 		this.grid = new GridController(this.gridHost, this.app, {
 			onChange: () => {
 				this.plugin.requestSave(this);
@@ -255,6 +362,24 @@ export class CsvView extends FileView {
 			},
 			getSourcePath: () => this.file?.path,
 			onSearchColumn: (col: number) => this.openSearchInColumn(col),
+			onHideColumn: col => this.hideViewColumn(col),
+			onSetColumnTitleHidden: (col, hidden) => {
+				const column = this.grid?.getColumnReference(col);
+				const view = this.currentView();
+				if (!this.file || !view || !column) return;
+				void this.setColumnTitleHidden(this.file, view.name, column, hidden)
+					.catch(error => new Notice(error instanceof Error ? error.message : String(error)));
+			},
+			onEditButtonColumn: col => this.editButtonProperty?.(col),
+			onDeleteButtonColumn: col => {
+				const column = this.grid?.getColumnReference(col);
+				const view = this.currentView();
+				if (!this.file || !view || !column?.virtual) return;
+				void this.removeColumnButton(this.file, view.name, column)
+					.catch(error => new Notice(error instanceof Error ? error.message : String(error)));
+			},
+			onSortColumn: (col: number, direction) => this.sortViewColumn(col, direction),
+			allowViewTransforms: () => this.activeViewName !== ORIGINAL_VIEW,
 			getColumnWidthLimits: () => ({
 				autoFit: this.plugin.settings.autoFitColumns,
 				min: this.plugin.settings.minColumnWidth,
@@ -263,70 +388,7 @@ export class CsvView extends FileView {
 		});
 		this.grid.file = this.file;
 		this.grid.mount();
-		// A file may already be on the leaf by the time the grid is built.
-		this.linksPanel.setFile(this.file?.path ?? null);
-	}
-
-	// ── Title & header menu ─────────────────────────────────────────────────
-
-	/**
-	 * The editable file title above the grid. A markdown note gets one for
-	 * free; a custom view has to build its own, so clicking the name renames
-	 * the file here the same way it does in a note: click, type, Enter (or
-	 * click away).
-	 */
-	private ensureInlineTitle(): void {
-		if (this.inlineTitleEl) return;
-		const titleEl = this.contentEl.createDiv({
-			cls: "inline-title super-csv-editor-title",
-		});
-		titleEl.contentEditable = "true";
-		titleEl.spellcheck = false;
-		titleEl.tabIndex = -1;
-		titleEl.setAttr("enterkeyhint", "done");
-
-		this.registerDomEvent(titleEl, "keydown", (event: KeyboardEvent) => {
-			if (event.key === "Enter") {
-				event.preventDefault();
-				titleEl.blur();
-			} else if (event.key === "Escape") {
-				event.preventDefault();
-				this.updateInlineTitle();
-				titleEl.blur();
-			}
-		});
-		this.registerDomEvent(titleEl, "blur", () => {
-			void this.commitInlineTitle();
-		});
-
-		this.inlineTitleEl = titleEl;
-		this.updateInlineTitle();
-	}
-
-	private updateInlineTitle(): void {
-		this.inlineTitleEl?.setText(this.file?.basename ?? "");
-	}
-
-	/**
-	 * Renames the file to whatever the title now reads. An unchanged or empty
-	 * name is a no-op, so merely focusing and leaving the title costs nothing.
-	 */
-	private async commitInlineTitle(): Promise<void> {
-		const file = this.file;
-		const titleEl = this.inlineTitleEl;
-		if (!file || !titleEl) return;
-		const newPath = newPathAfterRename(file.path, titleEl.getText());
-		if (newPath === file.path) {
-			this.updateInlineTitle();
-			return;
-		}
-		try {
-			await this.app.fileManager.renameFile(file, newPath);
-		} catch (error) {
-			const detail = error instanceof Error ? error.message : String(error);
-			new Notice(`Could not rename "${file.name}": ${detail}`);
-		}
-		this.updateInlineTitle();
+		this.applyLinkedMentionsSetting();
 	}
 
 	/**
@@ -348,6 +410,16 @@ export class CsvView extends FileView {
 		});
 	}
 
+	applyLinkedMentionsSetting(): void {
+		if (this.plugin.settings.showLinkedMentions === false) {
+			this.linksPanel?.dispose();
+			this.linksPanel = null;
+		} else if (this.grid && !this.linksPanel) {
+			this.linksPanel = new LinksPanel(this.app, this.contentEl);
+			this.linksPanel.setFile(this.file?.path ?? null);
+		}
+	}
+
 	/** Redraws the links panel from the vault, e.g. after a link-index rebuild. */
 	refreshLinksPanel(): void {
 		this.linksPanel?.refresh();
@@ -366,17 +438,23 @@ export class CsvView extends FileView {
 	private ensureSearchChrome(): void {
 		if (this.searchRowEl) return;
 		const toolbar = this.contentEl.createDiv({ cls: "super-csv-editor-toolbar" });
-		// A native clickable-icon look, plus a label: an icon alone left people
-		// guessing what the control did. Its aria-label is also the tooltip.
-		const button = toolbar.createEl("button", {
-			cls: "clickable-icon super-csv-editor-search-button",
+		const context = toolbar.createDiv({ cls: "super-csv-editor-view-context" });
+		this.buildViewPicker(context);
+		this.buildRowCountMenu(context);
+		const actions = toolbar.createDiv({ cls: "super-csv-editor-view-actions" });
+		this.buildOrderingMenu(actions, "sort", "Sort", "arrow-up-down");
+		this.buildOrderingMenu(actions, "group", "Group", "lucide-stretch-horizontal");
+		this.buildFilterMenu(actions);
+		this.buildPropertiesMenu(actions);
+		const button = actions.createEl("button", {
+			cls: "clickable-icon super-csv-editor-search-button super-csv-editor-view-transform",
+			attr: { type: "button", "aria-label": "Search this sheet", title: "Search this sheet" },
 		});
-		button.type = "button";
 		setIcon(button, "search");
 		button.createSpan({ cls: "super-csv-editor-search-button-label", text: "Search" });
-		button.setAttribute("aria-label", "Search this sheet");
 		button.addEventListener("click", () => this.toggleSearch());
 		this.searchButtonEl = button;
+		this.toolbarButton(actions, "New", "plus", () => this.grid?.addRowAtStart());
 
 		const row = this.contentEl.createDiv({ cls: "super-csv-editor-search is-hidden" });
 		const icon = row.createSpan({ cls: "super-csv-editor-search-icon" });
@@ -434,6 +512,1056 @@ export class CsvView extends FileView {
 			new Notice(n === 0 ? "No matches" : `Replaced ${n}`);
 		});
 		this.searchRowEl = row;
+	}
+
+	private toolbarButton(parent: HTMLElement, label: string, icon: string, action: (event: MouseEvent) => void): HTMLButtonElement {
+		const button = parent.createEl("button", { cls: "clickable-icon super-csv-editor-search-button", attr: { type: "button", "aria-label": label, title: label } });
+		setIcon(button, icon);
+		button.createSpan({ cls: "super-csv-editor-search-button-label", text: label });
+		button.addEventListener("click", action);
+		return button;
+	}
+
+	private buildRowCountMenu(toolbar: HTMLElement): void {
+		const menu = toolbar.createEl("details", { cls: "super-csv-editor-row-count-menu" });
+		this.rowCountMenu = menu;
+		const summary = menu.createEl("summary", { cls: "clickable-icon super-csv-editor-search-button super-csv-editor-view-count" });
+		this.viewCount = summary.createSpan({ cls: "super-csv-editor-view-count-label", attr: { "aria-live": "polite" } });
+		setIcon(summary.createSpan({ cls: "super-csv-editor-view-count-icon", attr: { "aria-hidden": "true" } }), "list-ordered");
+		const panel = menu.createDiv({ cls: "super-csv-editor-row-count-popup" });
+		const resultCount = panel.createDiv({ cls: "super-csv-editor-row-count-heading" });
+		const label = panel.createEl("label", { cls: "super-csv-editor-view-transform" });
+		label.createSpan({ text: "Limit number of results" });
+		const input = label.createEl("input", { attr: { type: "number", min: "1", step: "1", placeholder: "For example, 10" } });
+		const actions = panel.createDiv({ cls: "super-csv-editor-row-count-actions" });
+		let pending = Promise.resolve();
+		const updateLimit = (limit?: number) => {
+			const file = this.file;
+			const name = this.activeViewName;
+			if (!file || name === ORIGINAL_VIEW) return;
+			pending = pending.then(async () => {
+				if (this.file !== file) return;
+				const previous = this.getViews().find(view => view.name === name);
+				if (!previous || previous.limit === limit) return;
+				await this.replaceView(file, previous, { ...previous, limit });
+			}).catch(error => {
+				if (this.file === file && this.activeViewName === name) input.value = String(this.currentView()?.limit ?? "");
+				new Notice(error instanceof Error ? error.message : String(error));
+			}).finally(() => {
+				if (menu.open) showAll.disabled = this.currentView()?.limit === undefined;
+			});
+		};
+		const showAll = this.toolbarButton(actions, "Show all", "rotate-ccw", () => {
+			input.value = "";
+			updateLimit();
+		});
+		showAll.addClass("super-csv-editor-view-transform");
+		const copy = this.toolbarButton(actions, "Copy to clipboard", "copy", () => {
+			const file = this.file;
+			const name = this.activeViewName;
+			void pending.then(async () => {
+				if (this.file === file && this.activeViewName === name) await this.grid?.copyVisibleRows();
+			});
+			menu.open = false;
+			summary.focus();
+		});
+		input.addEventListener("change", () => {
+			const limit = input.valueAsNumber;
+			if (!input.validity.valid || (input.value && !Number.isSafeInteger(limit))) {
+				input.value = String(this.currentView()?.limit ?? "");
+				new Notice("Enter a positive whole number.");
+				return;
+			}
+			updateLimit(input.value ? limit : undefined);
+		});
+		input.addEventListener("keydown", event => {
+			if (event.key !== "Enter") return;
+			event.preventDefault();
+			input.blur();
+		});
+		menu.addEventListener("toggle", () => {
+			if (!menu.open) return;
+			resultCount.setText(this.viewCount?.textContent ?? "");
+			const current = this.currentView();
+			const limit = current?.limit;
+			input.value = String(limit ?? "");
+			showAll.disabled = limit === undefined;
+			this.fitToolbarPopup(panel);
+			(current ? input : copy).focus();
+		});
+		menu.addEventListener("keydown", event => {
+			if (event.key !== "Escape") return;
+			event.stopPropagation();
+			menu.open = false;
+			summary.focus();
+		});
+		this.registerDomEvent(this.contentEl.ownerDocument, "pointerdown", event => {
+			if (menu.open && !event.composedPath().includes(menu)) menu.open = false;
+		});
+	}
+
+	private fitToolbarPopup(panel: HTMLElement): void {
+		const bounds = this.contentEl.getBoundingClientRect();
+		panel.setCssProps({ "--super-csv-popup-width": `${Math.max(0, bounds.width - 16)}px`, "--super-csv-popup-shift": "0px" });
+		if (panel.classList.contains("super-csv-editor-properties-popup") && panel.parentElement) {
+			const viewport = panel.ownerDocument.documentElement.clientHeight;
+			const anchor = panel.parentElement.getBoundingClientRect();
+			const below = viewport - anchor.bottom - 14;
+			const above = anchor.top - 14;
+			const openAbove = below < 240 && above > below;
+			panel.toggleClass("is-above", openAbove);
+			panel.setCssProps({ "--super-csv-properties-height": `${Math.max(0, openAbove ? above : below)}px` });
+		}
+		const popup = panel.getBoundingClientRect();
+		const shift = Math.max(bounds.left + 8, Math.min(popup.left, bounds.right - 8 - popup.width)) - popup.left;
+		if (shift) panel.setCssProps({ "--super-csv-popup-shift": `${shift}px` });
+	}
+
+	private describeViewColumns(table: CsvTable, view: SavedCsvView): (col: number) => ReturnType<typeof columnPresentation> {
+		const count = columnCount(table);
+		const types = viewColumnTypes(table.headers, count, view);
+		const formulas = formulaSources(table.headers, count, view);
+		return col => {
+			const value = columnPresentation(table.rows, col, types.get(col));
+			return formulas.has(col) ? { ...value, icon: FORMULA_ICON } : value;
+		};
+	}
+
+	override onResize(): void {
+		for (const menu of [this.viewPicker, this.rowCountMenu, this.openOrderingMenu, this.filterMenu, this.propertiesMenu]) {
+			if (!menu?.open) continue;
+			const panel = menu.querySelector<HTMLElement>(":scope > div");
+			if (panel) this.fitToolbarPopup(panel);
+		}
+	}
+
+	private buildOrderingMenu(parent: HTMLElement, kind: OrderingKind, label: string, icon: string): void {
+		const menu = parent.createEl("details", { cls: "super-csv-editor-order-menu super-csv-editor-view-transform" });
+		const summary = menu.createEl("summary", { cls: "clickable-icon super-csv-editor-search-button", attr: { "aria-label": label, title: label } });
+		if (kind === "sort") this.sortButton = summary;
+		setIcon(summary, icon);
+		summary.createSpan({ cls: "super-csv-editor-search-button-label", text: label });
+		const panel = menu.createDiv({ cls: "super-csv-editor-order-popup" });
+		menu.addEventListener("toggle", () => {
+			if (!menu.open) {
+				if (this.openOrderingMenu === menu) this.openOrderingMenu = null;
+				return;
+			}
+			const file = this.file;
+			const table = this.grid?.getTable();
+			const selected = this.currentView();
+			if (!file || !table || !selected) {
+				menu.open = false;
+				return;
+			}
+			if (this.openOrderingMenu && this.openOrderingMenu !== menu) this.openOrderingMenu.open = false;
+			this.openOrderingMenu = menu;
+			panel.empty();
+			let current = selected;
+			mountOrderingControls(panel, table, kind, kind === "sort" ? viewSorts(current) : viewGroups(current), async rules => {
+				const settings = kind === "sort" ? viewSortSettings(rules) : viewGroupSettings(rules);
+				const next = { ...current, ...settings };
+				await this.replaceView(file, current, next);
+				current = next;
+			}, () => this.fitToolbarPopup(panel), this.describeViewColumns(table, selected));
+		});
+		menu.addEventListener("keydown", event => {
+			if (event.key !== "Escape" || !menu.open) return;
+			event.stopPropagation();
+			menu.open = false;
+			summary.focus();
+		});
+		this.registerDomEvent(this.contentEl.ownerDocument, "pointerdown", event => {
+			if (menu.open && !event.composedPath().includes(menu)) menu.open = false;
+		});
+	}
+
+	private buildViewPicker(toolbar: HTMLElement): void {
+		const picker = toolbar.createEl("details", { cls: "super-csv-editor-view-picker" });
+		this.viewPicker = picker;
+		const summary = picker.createEl("summary", { attr: { "aria-label": "Choose a view" } });
+		setIcon(summary.createSpan(), "table");
+		this.viewNameEl = summary.createSpan({ text: INITIAL_VIEW_NAME });
+		setIcon(summary.createSpan({ cls: "super-csv-editor-view-picker-chevron" }), "chevrons-up-down");
+		const options = picker.createDiv({ cls: "super-csv-editor-view-options" });
+		const browse = options.createDiv();
+		const searchBox = browse.createDiv({ cls: "super-csv-editor-view-search" });
+		setIcon(searchBox.createSpan({ attr: { "aria-hidden": "true" } }), "search");
+		const search = searchBox.createEl("input", { attr: { type: "search", placeholder: "Find a view…", "aria-label": "Find a view" } });
+		this.viewSearch = search;
+		this.viewList = browse.createDiv({ cls: "super-csv-editor-view-list" });
+		this.viewConfiguration = options.createDiv({ cls: "super-csv-editor-view-configuration" });
+		const footer = browse.createDiv({ cls: "super-csv-editor-view-footer" });
+		this.toolbarButton(footer, "Add view", "plus", () => {
+			const file = this.file;
+			if (!file) return;
+			void this.saveViewSettings(file, views => {
+				const name = availableViewName(views, INITIAL_VIEW_NAME);
+				views.push({ name });
+				return name;
+			}).then(() => {
+				const current = this.currentView();
+				if (current && picker.open && this.file === file) this.configureView(current);
+			}).catch(error => new Notice(String(error)));
+		});
+		this.originalViewButton = this.toolbarButton(footer, ORIGINAL_VIEW_NAME, "table", () => this.selectView(ORIGINAL_VIEW));
+		this.originalViewButton.addClass("super-csv-editor-original-view");
+		search.addEventListener("input", () => this.renderViewList());
+		picker.addEventListener("toggle", () => {
+			if (!picker.open) return;
+			search.value = "";
+			this.viewConfiguration?.empty();
+			browse.hidden = false;
+			this.renderViewList();
+			this.fitToolbarPopup(options);
+			search.focus();
+		});
+		picker.addEventListener("keydown", event => {
+			if (event.key !== "Escape") return;
+			event.stopPropagation();
+			picker.open = false;
+			summary.focus();
+		});
+		this.registerDomEvent(this.contentEl.ownerDocument, "pointerdown", event => {
+			if (picker.open && !event.composedPath().includes(picker)) picker.open = false;
+		});
+	}
+
+	private renderViewList(): void {
+		const list = this.viewList;
+		if (!list) return;
+		const scrollTop = list.scrollTop;
+		list.empty();
+		this.originalViewButton?.setAttribute("aria-pressed", String(this.activeViewName === ORIGINAL_VIEW));
+		const query = this.viewSearch?.value.trim().toLowerCase() ?? "";
+		const rowsContainer = list.createDiv();
+		const rows: { row: HTMLElement; handle: HTMLButtonElement; name: string }[] = [];
+		for (const view of this.getViews()) {
+			const label = savedViewLabel(view.name);
+			if (!label.toLowerCase().includes(query)) continue;
+			const row = rowsContainer.createDiv({ cls: "super-csv-editor-view-option" });
+			const selected = view.name === this.activeViewName;
+			row.toggleClass("is-current", selected);
+			const handle = row.createEl("button", {
+				cls: "clickable-icon super-csv-editor-view-handle",
+				attr: { type: "button", "aria-label": `Move view: ${label}`, "data-view-name": view.name },
+			});
+			setIcon(handle, "table");
+			const select = row.createEl("button", {
+				cls: "super-csv-editor-view-select",
+				attr: { type: "button", "aria-pressed": String(selected) },
+			});
+			select.createSpan({ cls: "super-csv-editor-view-label", text: label, attr: { title: label } });
+			select.addEventListener("click", () => this.selectView(view.name));
+			const edit = row.createEl("button", { cls: "clickable-icon", attr: { type: "button", "aria-label": `Configure view: ${label}` } });
+			setIcon(edit, "chevron-right");
+			edit.addEventListener("click", () => this.configureView(view));
+			rows.push({ row, handle, name: view.name });
+		}
+		list.scrollTop = scrollTop;
+		wirePropertyReorder(rowsContainer, rows, (from, to) => {
+			const file = this.file;
+			const source = rows[from];
+			const target = rows[to];
+			if (!file || !source || !target || source === target) return;
+			void this.saveViewSettings(file, views => {
+				const sourceIndex = views.findIndex(view => view.name === source.name);
+				if (sourceIndex < 0 || !views.some(view => view.name === target.name)) {
+					throw new Error("The list of views changed. Open it again to reorder the views.");
+				}
+				const [moved] = views.splice(sourceIndex, 1);
+				const targetIndex = views.findIndex(view => view.name === target.name);
+				views.splice(targetIndex + Number(from < to), 0, moved!);
+			}).then(() => {
+				if (this.file !== file || !this.viewPicker?.open) return;
+				Array.from(list.querySelectorAll<HTMLButtonElement>(".super-csv-editor-view-handle"))
+					.find(handle => handle.dataset.viewName === source.name)?.focus({ preventScroll: true });
+			}).catch(error => new Notice(error instanceof Error ? error.message : String(error)));
+		}, list.parentElement ?? list);
+	}
+
+	private selectView(name: ViewSelection): void {
+		const previous = this.activeViewName;
+		this.activateView(name);
+		if (this.activeViewName !== previous) this.app.workspace.requestSaveLayout();
+		this.viewNameEl?.parentElement?.focus();
+	}
+
+	private activateView(name: ViewSelection): void {
+		this.activeViewName = name;
+		if (this.viewPicker) this.viewPicker.open = false;
+		if (this.openOrderingMenu) this.openOrderingMenu.open = false;
+		if (this.rowCountMenu) this.rowCountMenu.open = false;
+		if (this.propertiesMenu) this.propertiesMenu.open = false;
+		if (this.filterMenu) this.filterMenu.open = false;
+		if (name === ORIGINAL_VIEW) {
+			this.resetSearch();
+			this.grid?.setFilter("", null);
+		}
+		this.syncSavedViews();
+	}
+
+	private syncSavedViews(): void {
+		const views = this.getViews();
+		const current = this.currentView(views);
+		if (current) this.activeViewName = current.name;
+		this.contentEl.toggleClass("is-original-view", this.activeViewName === ORIGINAL_VIEW);
+		const allFilters = current && this.grid?.getTable().savedViews?.[0]?.allViewFilters;
+		this.grid?.setSavedView(current && viewWithSharedColumns(current, views[0]?.sharedVirtualColumns), allFilters, this.viewFilterSourcePath);
+		this.sortButton?.toggleClass("has-sort", viewSorts(current).length > 0);
+		this.filterMenu?.toggleClass("has-filter", !!(allFilters || savedViewFilter(current)));
+		const label = current ? savedViewLabel(current.name) : ORIGINAL_VIEW_NAME;
+		this.viewNameEl?.setText(label);
+		this.viewNameEl?.parentElement?.setAttribute("title", label);
+		if (this.viewPicker?.open) this.renderViewList();
+		this.updateSearchCount();
+	}
+
+	private getViews(): SavedCsvView[] {
+		return configuredViews(this.grid?.getTable().savedViews);
+	}
+
+	private currentView(views = this.getViews()): SavedCsvView | undefined {
+		if (this.activeViewName === ORIGINAL_VIEW) return;
+		return views.find(view => view.name === this.activeViewName) ?? views.find(view => view.default)!;
+	}
+
+	private configureView(view: SavedCsvView): void {
+		const file = this.file;
+		const panel = this.viewConfiguration;
+		const search = this.viewSearch;
+		const browse = this.viewList?.parentElement;
+		if (!file || !panel || !search || !browse) return;
+		browse.hidden = true;
+		panel.empty();
+		const back = () => {
+			panel.empty();
+			browse.hidden = false;
+			search.focus();
+		};
+		const header = panel.createDiv({ cls: "super-csv-editor-view-config-header" });
+		const backButton = header.createEl("button", { cls: "clickable-icon", attr: { type: "button", "aria-label": "Back to views" } });
+		setIcon(backButton, "chevron-left");
+		backButton.addEventListener("click", back);
+		header.createSpan({ text: "Configure view" });
+		const more = header.createEl("button", { cls: "clickable-icon", attr: { type: "button", "aria-label": "View actions", "aria-haspopup": "menu" } });
+		setIcon(more, "ellipsis-vertical");
+		const close = header.createEl("button", { cls: "clickable-icon", attr: { type: "button", "aria-label": "Close view configuration" } });
+		setIcon(close, "x");
+		close.addEventListener("click", () => {
+			if (this.viewPicker) this.viewPicker.open = false;
+			this.viewNameEl?.parentElement?.focus();
+		});
+		const name = panel.createEl("input", { attr: { type: "text", "aria-label": "View name" }, value: view.name });
+		const label = panel.createEl("label", { cls: "super-csv-editor-view-row-numbers" });
+		const rowNumbers = label.createEl("input", { attr: { type: "checkbox" } });
+		rowNumbers.checked = !view.hideRowNumbers;
+		label.appendText("Show row numbers");
+		const emptyColumnsLabel = panel.createEl("label", { cls: "super-csv-editor-view-row-numbers" });
+		const emptyColumns = emptyColumnsLabel.createEl("input", { attr: { type: "checkbox" } });
+		emptyColumns.checked = view.hideEmptyColumns === true;
+		emptyColumnsLabel.appendText("Hide empty columns");
+
+		let current = view;
+		let pending = Promise.resolve();
+		const run = (operation: () => Promise<void>) => {
+			pending = pending.then(operation).catch(error => {
+				name.value = current.name;
+				rowNumbers.checked = !current.hideRowNumbers;
+				emptyColumns.checked = current.hideEmptyColumns === true;
+				new Notice(error instanceof Error ? error.message : String(error));
+			});
+		};
+		const update = async (next: SavedCsvView) => {
+			await this.replaceView(file, current, next);
+			current = next;
+		};
+		name.addEventListener("change", () => {
+			const next = name.value.trim();
+			name.value = next;
+			run(async () => { await update({ ...current, name: next }); });
+		});
+		name.addEventListener("keydown", event => {
+			if (event.key === "Enter") name.blur();
+		});
+		rowNumbers.addEventListener("change", () => {
+			const hideRowNumbers = !rowNumbers.checked || undefined;
+			run(async () => { await update({ ...current, hideRowNumbers }); });
+		});
+		emptyColumns.addEventListener("change", () => {
+			const hideEmptyColumns = emptyColumns.checked || undefined;
+			run(async () => { await update({ ...current, hideEmptyColumns }); });
+		});
+		const widths = panel.createDiv({ cls: "super-csv-editor-view-widths" });
+		for (const [key, caption] of [["minColumnWidth", "Min width (px)"], ["maxColumnWidth", "Max width (px)"]] as const) {
+			const field = widths.createEl("label", { text: caption });
+			const input = field.createEl("input", {
+				attr: { type: "text", inputmode: "numeric", placeholder: String(this.plugin.settings[key] ?? "") },
+				value: String(view[key] ?? ""),
+			});
+			input.addEventListener("change", () => {
+				const text = input.value.trim();
+				const value = text === "" ? undefined : Number(text);
+				run(async () => {
+					try {
+						if (value !== undefined && (!/^\d+$/.test(text) || !Number.isSafeInteger(value))) {
+							throw new Error("Enter a whole number of pixels or leave the width blank.");
+						}
+						if (value !== current[key]) await update({ ...current, [key]: value });
+					} finally {
+						if (input.value.trim() === text) input.value = String(current[key] ?? "");
+					}
+				});
+			});
+			input.addEventListener("keydown", event => {
+				if (event.key === "Enter") input.blur();
+			});
+		}
+		panel.createDiv({ cls: "super-csv-editor-view-width-hint", text: "Blank uses plugin settings. A maximum of 0 is unlimited." });
+		more.addEventListener("click", event => {
+			const menu = Menu.forEvent(event).setParentElement(panel);
+			menu.addItem(item => item.setTitle("Default view").setIcon("layers").setChecked(current.default === true).onClick(() => run(async () => {
+				if (current.default) return;
+				await this.saveViewSettings(file, views => {
+					const index = this.viewIndex(views, current);
+					views.forEach((saved, i) => { views[i] = { ...saved, default: i === index || undefined }; });
+				});
+				current = { ...current, default: true };
+			})));
+			menu.addItem(item => item.setTitle("Duplicate view").setIcon("copy").onClick(() => run(async () => {
+				await this.saveViewSettings(file, views => {
+					const source = views[this.viewIndex(views, current)]!;
+					const copyName = availableViewName(views, `${source.name} copy`);
+					views.push({ ...source, name: copyName, default: undefined });
+					return copyName;
+				});
+				const selected = this.currentView();
+				if (selected && this.viewPicker?.open && this.file === file && panel.contains(more)) this.configureView(selected);
+			})));
+			menu.addSeparator();
+			menu.addItem(item => item.setTitle("Delete view").setIcon("trash-2").setWarning(true).onClick(() => run(async () => {
+				await this.saveViewSettings(file, views => {
+					views.splice(this.viewIndex(views, current), 1);
+					const first = views[0];
+					if (first && current.default) views[0] = { ...first, default: true };
+				});
+				if (this.viewPicker?.open && panel.contains(more)) back();
+			})));
+			const bounds = more.getBoundingClientRect();
+			menu.showAtPosition({ x: bounds.left, y: bounds.bottom }, more.ownerDocument);
+		});
+		name.focus();
+		name.select();
+	}
+
+	private buildFilterMenu(parent: HTMLElement): void {
+		const menu = parent.createEl("details", { cls: "super-csv-editor-order-menu super-csv-editor-filter-menu super-csv-editor-view-transform" });
+		this.filterMenu = menu;
+		const summary = menu.createEl("summary", { cls: "clickable-icon super-csv-editor-search-button", attr: { "aria-label": "Filter", title: "Filter" } });
+		setIcon(summary, "list-filter");
+		summary.createSpan({ cls: "super-csv-editor-search-button-label", text: "Filter" });
+		const panel = menu.createDiv({ cls: "super-csv-editor-order-popup super-csv-editor-filter-popup" });
+		const close = () => {
+			const active = panel.ownerDocument.activeElement as HTMLElement | null;
+			if (active && panel.contains(active)) active.blur();
+			menu.open = false;
+		};
+		menu.addEventListener("toggle", () => {
+			if (!menu.open) { panel.empty(); return; }
+			const file = this.file;
+			const table = this.grid?.getTable();
+			const view = this.currentView();
+			if (!file || !table || !view) { menu.open = false; return; }
+			if (this.openOrderingMenu) this.openOrderingMenu.open = false;
+			if (this.propertiesMenu) this.propertiesMenu.open = false;
+			panel.empty();
+			const describe = this.describeViewColumns(table, view);
+			mountViewFilters(panel, table, { all: table.savedViews?.[0]?.allViewFilters, current: savedViewFilter(view) }, async (scope, filter) => {
+				if (scope === "all") return this.saveViewSettings(file, () => {}, { filter });
+				await this.updateNamedView(file, view.name, current => ({ ...current, noteTitleSearch: undefined, filter: undefined, filters: filter }));
+			}, col => describe(col).icon);
+			this.fitToolbarPopup(panel);
+			panel.querySelector<HTMLElement>(".super-csv-editor-filter-section summary")?.focus();
+		});
+		menu.addEventListener("keydown", event => {
+			if (event.key !== "Escape" || !menu.open) return;
+			event.stopPropagation();
+			close();
+			summary.focus();
+		});
+		this.registerDomEvent(this.contentEl.ownerDocument, "pointerdown", event => {
+			if (menu.open && !event.composedPath().includes(menu)) close();
+		});
+	}
+
+	private viewIndex(views: SavedCsvView[], previous: SavedCsvView): number {
+		const index = views.findIndex(view => view.name === previous.name && JSON.stringify(view) === JSON.stringify(previous));
+		if (index < 0) throw new Error("This view changed elsewhere. Open its settings again.");
+		return index;
+	}
+
+	private replaceView(file: TFile, previous: SavedCsvView, next: SavedCsvView): Promise<void> {
+		return this.saveViewSettings(file, views => {
+			const index = this.viewIndex(views, previous);
+			if (!next.name) throw new Error("Enter a view name.");
+			if (next.name.toLowerCase() === ORIGINAL_VIEW_NAME.toLowerCase() && next.name.toLowerCase() !== previous.name.toLowerCase()) {
+				throw new Error("Original is a built-in view name.");
+			}
+			if (availableViewName(views.filter((_, i) => i !== index), next.name) !== next.name) {
+				throw new Error("A view with this name already exists.");
+			}
+			views[index] = next;
+			return this.activeViewName === previous.name ? next.name : undefined;
+		});
+	}
+
+	private async saveViewSettings(file: TFile, update: (views: SavedCsvView[], table: CsvTable, virtualColumns: SharedVirtualColumn[]) => string | void, shared?: { filter?: FilterGroup }): Promise<void> {
+		if (this.file !== file || !isCsvPath(file.path)) throw new Error("Reopen the CSV to change this view.");
+		const setting = this.plugin.settings.delimiter;
+		const selection: { name?: string } = {};
+		const text = await this.app.vault.process(file, current => {
+			const delimiter = setting === "auto" ? detectDelimiter(current) : setting;
+			const table = parseCsv(current, delimiter);
+			const views = configuredViews(table.savedViews);
+			const virtualColumns = [...(views[0]?.sharedVirtualColumns ?? [])];
+			selection.name = update(views, table, virtualColumns) ?? undefined;
+			const allFilters = shared ? shared.filter : table.savedViews?.[0]?.allViewFilters;
+			if ((allFilters || virtualColumns.length) && !views.length) views.push({ name: INITIAL_VIEW_NAME, default: true });
+			const first = views[0];
+			if (first) views[0] = { ...first, allViewFilters: allFilters, sharedVirtualColumns: virtualColumns.length ? virtualColumns : undefined };
+			for (let i = 1; i < views.length; i++) {
+				const view = views[i]!;
+				if (view.allViewFilters || view.sharedVirtualColumns) views[i] = { ...view, allViewFilters: undefined, sharedVirtualColumns: undefined };
+			}
+			if (!virtualColumns.length && views.length === 1 && first?.name === INITIAL_VIEW_NAME && !savedViewFilter(first) && !allFilters && !viewSorts(first).length && first.group === undefined && !first.hideRowNumbers && !first.hideEmptyColumns && !first.hiddenColumns?.length && !first.hiddenColumnTitles?.length && !first.columnOrder?.length && !first.columnFormulas?.length && !first.columnTypes?.length && first.limit === undefined && first.minColumnWidth === undefined && first.maxColumnWidth === undefined) views.pop();
+			return writeCsvViews(current, table, delimiter, views);
+		});
+		const grid = this.grid;
+		if (this.file !== file || !grid) return;
+		grid.syncSavedViewSettings(text);
+		const previous = this.activeViewName;
+		if (selection.name) this.activeViewName = selection.name;
+		this.syncSavedViews();
+		if (this.activeViewName !== previous) this.app.workspace.requestSaveLayout();
+	}
+
+	private updateNamedView(file: TFile, name: string, update: (view: SavedCsvView, table: CsvTable) => SavedCsvView): Promise<void> {
+		return this.saveViewSettings(file, (views, table) => {
+			const index = views.findIndex(candidate => candidate.name === name);
+			if (index < 0) throw new Error("This view changed elsewhere. Open its settings again.");
+			views[index] = update(views[index]!, table);
+		});
+	}
+
+	private sortViewColumn(col: number, direction: ViewOrderRule["direction"]): void {
+		const file = this.file;
+		const view = this.currentView();
+		const headers = this.grid?.getTable().headers;
+		const column = headers?.[col];
+		if (!file || !view || !headers || column === undefined || viewColumn(headers, column) !== col) return;
+		void this.updateNamedView(file, view.name, current => {
+			const rules = [{ column, direction }, ...viewSorts(current).filter(rule => rule.column !== column)];
+			return { ...current, ...viewSortSettings(rules) };
+		}).catch(error => new Notice(error instanceof Error ? error.message : String(error)));
+	}
+
+	private hideViewColumn(col: number): void {
+		const file = this.file;
+		const view = this.currentView();
+		const column = this.grid?.getColumnReference(col);
+		if (!file || !view || !column) return;
+		void this.setColumnVisibility(file, view.name, column, false)
+			.catch(error => new Notice(error instanceof Error ? error.message : String(error)));
+	}
+
+	private setColumnTitleHidden(file: TFile, name: string, column: ViewColumnReference, hide: boolean): Promise<void> {
+		const key = viewColumnKey(column);
+		return this.updateNamedView(file, name, view => {
+			const hidden = (view.hiddenColumnTitles ?? []).filter(reference => viewColumnKey(reference) !== key);
+			if (hide) hidden.push(column);
+			return { ...view, hiddenColumnTitles: hidden.length ? hidden : undefined };
+		});
+	}
+
+	private setColumnVisibility(file: TFile, name: string, column: ViewColumnReference, show: boolean): Promise<void> {
+		const key = viewColumnKey(column);
+		return this.updateNamedView(file, name, view => {
+			if (column.virtual) {
+				const shown = (view.shownVirtualColumns ?? []).filter(reference => viewColumnKey(reference) !== key);
+				if (show) shown.push(column);
+				return { ...view, shownVirtualColumns: shown.length ? shown : undefined };
+			}
+			const hidden = (view.hiddenColumns ?? []).filter(reference => viewColumnKey(reference) !== key);
+			if (!show) hidden.push(column);
+			return { ...view, hiddenColumns: hidden.length ? hidden : undefined };
+		});
+	}
+
+	private formulaDefinitions(table: CsvTable, viewName?: string) {
+		const views = configuredViews(table.savedViews);
+		const selected = viewName === undefined ? this.currentView(views) : views.find(view => view.name === viewName);
+		const effective = selected && viewWithSharedColumns(selected, views[0]?.sharedVirtualColumns);
+		return namedFormulaSources(table.headers, columnCount(table), effective);
+	}
+
+	private validateColumnFormula(table: CsvTable, name: string, expression: string, viewName?: string): void {
+		const formulas = this.formulaDefinitions(table, viewName);
+		if (name) formulas.set(name.toLowerCase(), { source: expression });
+		compileObsidianFormula(expression, table.headers, undefined, { formulas });
+	}
+
+	private setColumnFormula(file: TFile, view: string, name: string, expression: string, existing?: ViewColumnReference): Promise<void> {
+		if (!existing || existing.virtual) return this.updateVirtualColumn(file, view, name, existing, table => {
+			if (!expression) return;
+			this.validateColumnFormula(table, name, expression, view);
+			return { expression };
+		});
+		const key = viewColumnKey(existing);
+		return this.updateNamedView(file, view, (saved, table) => {
+			const rules = (saved.columnFormulas ?? []).filter(rule => viewColumnKey(rule.column) !== key);
+			if (expression) {
+				this.validateColumnFormula(table, name, expression, view);
+				rules.push({ column: existing, expression });
+			}
+			return { ...saved, columnFormulas: rules.length ? rules : undefined };
+		});
+	}
+
+	private saveColumnButton(file: TFile, view: string, options: ButtonOptions, name: string, existing?: ViewColumnReference): Promise<void> {
+		return this.updateVirtualColumn(file, view, name, existing, table => {
+			compileRowButton(options, table.headers, undefined, this.formulaDefinitions(table, view));
+			return options;
+		});
+	}
+
+	private removeColumnButton(file: TFile, view: string, column: ViewColumnReference): Promise<void> {
+		return this.updateVirtualColumn(file, view, column.header, column, () => undefined);
+	}
+
+	private updateVirtualColumn(
+		file: TFile,
+		view: string,
+		name: string,
+		existing: ViewColumnReference | undefined,
+		getContents: (table: CsvTable) => VirtualColumnContents | undefined,
+	): Promise<void> {
+		return this.saveViewSettings(file, (views, table, columns) => {
+			const origin = views.findIndex(candidate => candidate.name === view);
+			if (origin < 0) throw new Error("This view changed elsewhere. Open its settings again.");
+			const key = existing && viewColumnKey(existing);
+			const index = columns.findIndex(rule => viewColumnKey(rule.column) === key);
+			if (existing && index < 0) throw new Error("This column changed elsewhere. Open its settings again.");
+			const contents = getContents(table);
+			const column: ViewColumnReference = { occurrence: existing?.occurrence ?? 1, header: name, virtual: true };
+			if (contents) {
+				if (!name) throw new Error("Enter a column name.");
+				const references = [...viewColumns(table.headers, columnCount(table)), ...columns.map(rule => rule.column)];
+				if (references.some(reference => viewColumnKey(reference) !== key && reference.header.trim().toLowerCase() === name.toLowerCase())) {
+					throw new Error("A column with this name already exists.");
+				}
+				if (index < 0) {
+					columns.push({ column, ...contents });
+					const current = views[origin]!;
+					views[origin] = { ...current, shownVirtualColumns: [...(current.shownVirtualColumns ?? []), column] };
+					return;
+				}
+				columns[index] = { column, ...contents };
+				if (existing?.header === name) return;
+			} else if (index >= 0) columns.splice(index, 1);
+			else return;
+
+			const replace = (references?: ViewColumnReference[]) => references?.flatMap(reference =>
+				viewColumnKey(reference) !== key ? [reference] : contents ? [column] : []);
+			for (const [position, current] of views.entries()) {
+				views[position] = {
+					...current,
+					columnOrder: replace(current.columnOrder),
+					hiddenColumnTitles: replace(current.hiddenColumnTitles),
+					shownVirtualColumns: replace(current.shownVirtualColumns),
+				};
+			}
+		});
+	}
+
+	private mountFormulaEditor(
+		form: HTMLFormElement,
+		name: HTMLInputElement,
+		initial: string | undefined,
+		save: (name: string, expression: string) => Promise<void>,
+		remove?: { label: string; run: () => Promise<void> },
+		trackName = true,
+	): { input: HTMLTextAreaElement; commit: () => void } {
+		const input = createFormulaInput(form, initial);
+		const status = form.createDiv({ cls: "super-csv-editor-formula-feedback", attr: { role: "status" } });
+		const validate = (source: string) => {
+			const table = this.grid?.getTable();
+			if (table) this.validateColumnFormula(table, name.value.trim(), source);
+		};
+		if (initial !== undefined) {
+			try {
+				validate(initial);
+				status.setText("Valid formula");
+				status.dataset.state = "success";
+			} catch (error) {
+				status.setText(error instanceof Error ? error.message : String(error));
+				status.dataset.state = "error";
+			}
+		}
+		const originalName = name.value.trim();
+		const commit = mountPropertyAutosave(form, status, () => {
+			const title = trackName ? name.value.trim() : originalName;
+			const expression = input.value.trim();
+			if ((trackName && !title) || !expression) {
+				if (initial !== undefined) throw new Error(!title && trackName ? "Enter a column name." : "Enter a formula.");
+				return;
+			}
+			validate(expression);
+			return { title, expression };
+		}, ({ title, expression }) => save(title, expression),
+			initial !== undefined ? { title: originalName, expression: initial.trim() } : undefined, "Valid formula");
+		if (remove) {
+			const button = form.createEl("button", { text: remove.label, attr: { type: "button" } });
+			button.addEventListener("click", () => {
+				if (button.disabled) return;
+				button.disabled = true;
+				void remove.run().catch(error => {
+					status.setText(error instanceof Error ? error.message : String(error));
+					status.dataset.state = "error";
+				}).finally(() => { button.disabled = false; });
+			});
+		}
+		return { input, commit };
+	}
+
+	private buildPropertiesMenu(parent: HTMLElement): void {
+		const menu = parent.createEl("details", { cls: "super-csv-editor-properties-menu super-csv-editor-view-transform" });
+		this.propertiesMenu = menu;
+		const summary = menu.createEl("summary", { cls: "clickable-icon super-csv-editor-search-button", attr: { "aria-label": "Properties", title: "Properties" } });
+		setIcon(summary, "list");
+		summary.createSpan({ cls: "super-csv-editor-search-button-label", text: "Properties" });
+		const panel = menu.createDiv({ cls: "super-csv-editor-properties-popup" });
+		let pending = Promise.resolve();
+		let backFromRename: (() => void) | undefined;
+		let commitEditor: (() => void) | undefined;
+		const queuePropertyUpdate = (operation: () => Promise<void>) => {
+			const result = pending.then(operation);
+			pending = result.catch(() => {});
+			return result;
+		};
+		const finishEditing = () => {
+			const commit = commitEditor;
+			commitEditor = undefined;
+			commit?.();
+		};
+		const close = () => {
+			finishEditing();
+			menu.open = false;
+			summary.focus();
+		};
+		const showProperties = (query = "", focusColumn?: number, editColumn = false) => {
+			if (!menu.open) return;
+			const grid = this.grid;
+			const file = this.file;
+			const views = this.getViews();
+			const selected = this.currentView(views);
+			if (!grid || !file || !selected) {
+				menu.open = false;
+				return;
+			}
+			const view = viewWithSharedColumns(selected, views[0]?.sharedVirtualColumns);
+			backFromRename = undefined;
+			commitEditor = undefined;
+			panel.empty();
+			panel.style.removeProperty("--super-csv-popup-min-width");
+			const browse = panel.createDiv();
+			const searchBox = browse.createDiv({ cls: "super-csv-editor-view-search" });
+			setIcon(searchBox.createSpan({ attr: { "aria-hidden": "true" } }), "search");
+			const search = searchBox.createEl("input", { attr: { type: "search", "aria-label": "Find a column", placeholder: "Find a column…" } });
+			search.value = query;
+			const list = browse.createDiv({ cls: "super-csv-editor-properties-list" });
+			const table = grid.getTable();
+			const formulas = formulaSources(table.headers, columnCount(table), view);
+			const definitions = namedFormulaSources(table.headers, columnCount(table), view, formulas);
+			const buttons = new Map(view.columnButtons?.map(button => [viewColumnKey(button.column), button]));
+			const types = viewColumnTypes(table.headers, columnCount(table), view);
+			const hidden = new Set(view.hiddenColumns?.map(viewColumnKey));
+			const references = displayedViewColumns(table.headers, columnCount(table), view);
+			const propertyRows = orderedViewColumnIndexes(references, view.columnOrder).map(col => {
+				const reference = references[col]!;
+				const label = columnLabel(reference.header, col);
+				const key = viewColumnKey(reference);
+				const row = list.createDiv({ cls: "super-csv-editor-properties-row" });
+				const toggle = row.createEl("label", { cls: "super-csv-editor-properties-visibility" });
+				const checkbox = toggle.createEl("input", { attr: { type: "checkbox", "aria-label": `Show column ${col + 1}: ${label}` } });
+				const handle = row.createEl("button", { cls: "clickable-icon super-csv-editor-property-handle", attr: { type: "button", "aria-label": `Move column ${col + 1}: ${label}` } });
+				const columnButton = buttons.get(key);
+				setIcon(handle, columnButton ? BUTTON_ICON : formulas.has(col) ? FORMULA_ICON : columnPresentation(table.rows, col, types.get(col)).icon);
+				const button = row.createEl("button", { cls: "clickable-icon super-csv-editor-search-button", attr: { type: "button", title: label } });
+				button.createSpan({ cls: "super-csv-editor-view-label", text: label });
+				const reflectVisibility = () => {
+					row.toggleClass("is-column-hidden", !checkbox.checked);
+					button.setAttribute("aria-pressed", String(checkbox.checked));
+				};
+				checkbox.checked = !hidden.has(key);
+				reflectVisibility();
+				checkbox.addEventListener("change", () => {
+					const show = checkbox.checked;
+					reflectVisibility();
+					pending = pending.then(() => this.file === file ? this.setColumnVisibility(file, view.name, reference, show) : undefined).catch(error => {
+						const views = this.getViews();
+						const persisted = views.find(candidate => candidate.name === view.name);
+						const effective = persisted && viewWithSharedColumns(persisted, views[0]?.sharedVirtualColumns);
+						checkbox.checked = !effective?.hiddenColumns?.some(column => viewColumnKey(column) === key);
+						reflectVisibility();
+						new Notice(error instanceof Error ? error.message : String(error));
+					});
+				});
+				button.addEventListener("click", () => { checkbox.click(); });
+				row.addEventListener("click", event => {
+					if (event.target === row) checkbox.click();
+				});
+				const edit = row.createEl("button", { cls: "clickable-icon super-csv-editor-property-edit", attr: { type: "button", "aria-label": `Edit column ${col + 1}: ${label}` } });
+				setIcon(edit, "pencil");
+				edit.addEventListener("click", () => {
+					browse.hidden = true;
+					const form = panel.createEl("form", { cls: "super-csv-editor-property-rename" });
+					const header = form.createDiv({ cls: "super-csv-editor-view-config-header" });
+					const back = header.createEl("button", { cls: "clickable-icon", attr: { type: "button", "aria-label": "Back to properties" } });
+					setIcon(back, "chevron-left");
+					const editorTitle = header.createSpan({ cls: "super-csv-editor-view-label", text: `Edit ${label}` });
+					const dismiss = header.createEl("button", { cls: "clickable-icon", attr: { type: "button", "aria-label": "Close properties" } });
+					setIcon(dismiss, "x");
+					const field = form.createEl("label", { text: "Column name" });
+					const name = field.createEl("input", { attr: { type: "text" }, value: reference.header });
+					let currentReference = reference;
+					const hideTitleField = form.createEl("label", { cls: "super-csv-editor-view-row-numbers" });
+					const hideTitle = hideTitleField.createEl("input", { attr: { type: "checkbox" } });
+					hideTitleField.appendText("Hide title");
+					const titleIsHidden = () => this.getViews().find(candidate => candidate.name === view.name)
+						?.hiddenColumnTitles?.some(column => viewColumnKey(column) === viewColumnKey(currentReference)) ?? false;
+					hideTitle.checked = titleIsHidden();
+					hideTitle.addEventListener("change", () => {
+						const checked = hideTitle.checked;
+						pending = pending.then(() => this.setColumnTitleHidden(file, view.name, currentReference, checked)).catch(error => {
+							hideTitle.checked = titleIsHidden();
+							new Notice(error instanceof Error ? error.message : String(error));
+						});
+					});
+					const initialFormula = formulas.get(col);
+					let formulaInput: HTMLTextAreaElement | undefined;
+					const refreshList = () => {
+						finishEditing();
+						void pending.then(() => {
+							if (!menu.open || !panel.contains(form)) return;
+							const matches = columnLabel(currentReference.header, col).toLowerCase().includes(search.value.trim().toLowerCase());
+							showProperties(matches ? search.value : "", col);
+						});
+					};
+					if (columnButton) {
+						commitEditor = mountButtonEditor(form, name, columnButton, table.headers, definitions, (next, options) => queuePropertyUpdate(async () => {
+							await this.saveColumnButton(file, view.name, options, next, currentReference);
+							currentReference = { ...currentReference, header: next };
+						}), close, () => queuePropertyUpdate(async () => {
+							await this.removeColumnButton(file, view.name, currentReference);
+							if (panel.contains(form)) {
+								commitEditor = undefined;
+								if (menu.open) showProperties(search.value);
+							}
+						}));
+					} else if (initialFormula !== undefined) {
+						const editor = this.mountFormulaEditor(form, name, initialFormula, (next, expression) => queuePropertyUpdate(async () => {
+							const title = currentReference.virtual ? next : currentReference.header;
+							await this.setColumnFormula(file, view.name, title, expression, currentReference);
+							currentReference = { ...currentReference, header: title };
+						}), reference.virtual ? {
+							label: "Remove formula",
+							run: () => queuePropertyUpdate(async () => {
+								await this.setColumnFormula(file, view.name, currentReference.header, "", currentReference);
+								if (panel.contains(form)) {
+									commitEditor = undefined;
+									if (menu.open) showProperties(search.value);
+								}
+							}),
+						} : undefined, reference.virtual === true);
+						commitEditor = editor.commit;
+						formulaInput = editor.input;
+					} else {
+						const typeLabel = form.createEl("label", { cls: "super-csv-editor-formula-field", text: "Property type" });
+						const select = typeLabel.createEl("select", { cls: "dropdown" });
+						for (const [value, text] of [["text", "Text"], ["date", "Date"], ["number", "Number"]]) select.createEl("option", { value, text });
+						select.value = columnPresentation(table.rows, col, types.get(col)).type;
+						select.addEventListener("change", () => {
+							const type = select.value as ViewColumnType;
+							pending = pending.then(async () => {
+								await this.updateNamedView(file, view.name, saved => {
+									const currentKey = viewColumnKey(currentReference);
+									const rules = (saved.columnTypes ?? []).filter(rule => viewColumnKey(rule.column) !== currentKey);
+									return { ...saved, columnTypes: [...rules, { column: currentReference, type }] };
+								});
+								types.set(col, type);
+								setIcon(handle, columnPresentation(table.rows, col, type).icon);
+							}).catch(error => {
+								select.value = columnPresentation(table.rows, col, types.get(col)).type;
+								new Notice(error instanceof Error ? error.message : String(error));
+							});
+						});
+					}
+					if (!reference.virtual) {
+						const status = form.createDiv({ cls: "super-csv-editor-formula-feedback", attr: { role: "status" } });
+						let submittedName = name.value;
+						const commitProperty = commitEditor;
+						const commitName = mountPropertyAutosave(form, status, () => name.value, next => {
+							submittedName = next;
+							return queuePropertyUpdate(async () => {
+								if (this.file !== file || this.grid !== grid) throw new Error("Reopen the CSV to rename this column.");
+								const table = grid.getTable();
+								const index = viewColumns(table.headers, columnCount(table)).findIndex(column => viewColumnKey(column) === viewColumnKey(currentReference));
+								if (index < 0) throw new Error("This column changed elsewhere. Open its settings again.");
+								grid.renameColumn(index, next);
+								const renamed = grid.getTable();
+								currentReference = viewColumns(renamed.headers, columnCount(renamed))[index]!;
+								if (grid.isDirty()) await this.plugin.saveView(this);
+								if (grid.isDirty()) throw new Error("The column name could not be saved.");
+								editorTitle.setText("Edit " + columnLabel(currentReference.header, index));
+							});
+						}, name.value, "Column name updated");
+						commitEditor = () => {
+							commitName();
+							commitProperty?.();
+						};
+						name.addEventListener("keydown", event => {
+							if (event.key === "Escape") name.value = submittedName;
+						});
+					}
+					backFromRename = refreshList;
+					back.addEventListener("click", refreshList);
+					dismiss.addEventListener("click", close);
+					if (formulaInput) formulaInput.focus({ preventScroll: true });
+					else {
+						name.focus();
+						name.select();
+					}
+				});
+				return { row, handle, edit, col, label: label.toLowerCase() };
+			});
+			const empty = list.createDiv({ cls: "super-csv-editor-order-column-empty", text: "No matching columns" });
+			empty.hidden = propertyRows.length > 0;
+			const byColumn = new Map(propertyRows.map(item => [item.col, item]));
+			wirePropertyReorder(list, propertyRows, (from, to) => {
+				const source = propertyRows[from];
+				const target = propertyRows[to];
+				if (!source || !target || source === target) return;
+				pending = pending.then(async () => {
+					const previous = this.getViews().find(candidate => candidate.name === view.name);
+					if (!previous || this.file !== file) return;
+					const indexes = orderedViewColumnIndexes(references, previous.columnOrder);
+					indexes.splice(indexes.indexOf(source.col), 1);
+					indexes.splice(indexes.indexOf(target.col) + Number(from < to), 0, source.col);
+					const columnOrder = indexes.some((col, index) => col !== index) ? indexes.map(col => references[col]!) : undefined;
+					await this.replaceView(file, previous, { ...previous, columnOrder });
+					propertyRows.splice(0, propertyRows.length, ...indexes.map(col => byColumn.get(col)!));
+					const focused = panel.ownerDocument.activeElement === source.handle;
+					for (const { row } of propertyRows) list.insertBefore(row, empty);
+					if (focused) source.handle.focus({ preventScroll: true });
+				}).catch(error => {
+					new Notice(error instanceof Error ? error.message : String(error));
+				});
+			});
+			const filterProperties = () => {
+				const query = search.value.trim().toLowerCase();
+				let hasMatch = false;
+				for (const { row, label } of propertyRows) {
+					row.hidden = !label.includes(query);
+					hasMatch ||= !row.hidden;
+				}
+				empty.hidden = hasMatch;
+			};
+			search.addEventListener("input", filterProperties);
+			const footer = browse.createDiv({ cls: "super-csv-editor-view-footer" });
+			for (const type of ["formula", "button"] as const) {
+				const label = type === "formula" ? "Add formula" : "Add button";
+				this.toolbarButton(footer, label, type === "formula" ? FORMULA_ICON : BUTTON_ICON, () => {
+					browse.hidden = true;
+					const form = panel.createEl("form", { cls: "super-csv-editor-property-rename" });
+					const header = form.createDiv({ cls: "super-csv-editor-view-config-header" });
+					const showList = () => {
+						finishEditing();
+						void pending.then(() => {
+							if (menu.open && panel.contains(form)) showProperties(search.value);
+						});
+					};
+					const back = this.toolbarButton(header, "Back to properties", "chevron-left", showList);
+					back.querySelector(".super-csv-editor-search-button-label")?.remove();
+					header.createSpan({ text: label });
+					backFromRename = showList;
+					const field = form.createEl("label", { cls: "super-csv-editor-formula-field", text: "Column name" });
+					const name = field.createEl("input", { attr: { type: "text", ...(type === "button" && { placeholder: "Finish" }) } });
+					let reference: ViewColumnReference | undefined;
+					if (type === "formula") {
+						const editor = this.mountFormulaEditor(form, name, undefined, (title, expression) => queuePropertyUpdate(async () => {
+							await this.setColumnFormula(file, view.name, title, expression, reference);
+							reference = { header: title, occurrence: 1, virtual: true };
+						}));
+						commitEditor = editor.commit;
+					} else {
+						commitEditor = mountButtonEditor(form, name, undefined, table.headers, definitions, (title, options) => queuePropertyUpdate(async () => {
+							await this.saveColumnButton(file, view.name, options, title, reference);
+							reference = { header: title, occurrence: 1, virtual: true };
+						}), close);
+					}
+					name.focus();
+				});
+			}
+			this.toolbarButton(footer, "Add column", "plus", () => {
+				close();
+				if (this.file === file) grid.addColumnAtEnd();
+			});
+			this.fitToolbarPopup(panel);
+			panel.style.setProperty("--super-csv-popup-min-width", `${panel.getBoundingClientRect().width}px`);
+			filterProperties();
+			const edit = focusColumn === undefined ? undefined : byColumn.get(focusColumn)?.edit;
+			if (editColumn && edit) edit.click();
+			else (edit ?? search).focus();
+		};
+		let editOnOpen: number | undefined;
+		this.editButtonProperty = col => {
+			if (menu.open) {
+				finishEditing();
+				void pending.then(() => showProperties("", col, true));
+			} else {
+				editOnOpen = col;
+				menu.open = true;
+			}
+		};
+		menu.addEventListener("toggle", () => {
+			const col = editOnOpen;
+			editOnOpen = undefined;
+			if (menu.open) showProperties("", col, col !== undefined);
+			else finishEditing();
+		});
+		menu.addEventListener("keydown", event => {
+			if (!menu.open) return;
+			if (event.key === "Escape") {
+				event.preventDefault();
+				event.stopPropagation();
+				if (backFromRename) backFromRename();
+				else close();
+				return;
+			}
+			if (backFromRename) return;
+			if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+			const controls = Array.from(panel.querySelectorAll<HTMLElement>("button, input")).filter(control => !control.closest("[hidden]"));
+			const index = controls.indexOf(event.target as HTMLElement);
+			const next = event.key === "ArrowDown" ? controls[index + 1] : controls[index < 0 ? controls.length - 1 : index - 1];
+			event.preventDefault();
+			(next ?? summary).focus();
+		});
+		this.registerDomEvent(this.contentEl.ownerDocument, "pointerdown", event => {
+			if (menu.open && !event.composedPath().includes(menu)) {
+				finishEditing();
+				menu.open = false;
+			}
+		});
 	}
 
 	/**
@@ -512,7 +1640,7 @@ export class CsvView extends FileView {
 	openSearch(): void {
 		const row = this.searchRowEl;
 		const input = this.searchInputEl;
-		if (!row || !input) return;
+		if (!row || !input || this.activeViewName === ORIGINAL_VIEW) return;
 		row.removeClass("is-hidden");
 		this.searchOpen = true;
 		// The button reads as "on" while the box is up, the way a toggled icon
@@ -525,6 +1653,7 @@ export class CsvView extends FileView {
 
 	/** Opens the search bar scoped to a single column. */
 	openSearchInColumn(col: number): void {
+		if (this.activeViewName === ORIGINAL_VIEW) return;
 		this.searchColumn = col;
 		this.openSearch();
 		this.applySearch();
@@ -588,6 +1717,11 @@ export class CsvView extends FileView {
 		const query = this.searchInputEl?.value ?? "";
 		const filtered = query.trim() !== "";
 		const { shown, total } = this.grid?.filterCounts() ?? { shown: 0, total: 0 };
+		const rowCount = this.file ? `${shown} ${shown === 1 ? "row" : "rows"}` : "";
+		this.viewCount?.setText(rowCount);
+		this.viewCount?.parentElement?.setAttribute("aria-label", rowCount || "Row count");
+		this.viewCount?.parentElement?.setAttribute("title", rowCount || "Row count");
+		if (this.rowCountMenu?.open) this.rowCountMenu.querySelector<HTMLElement>(".super-csv-editor-row-count-heading")?.setText(rowCount);
 		if (this.searchCountEl) {
 			this.searchCountEl.setText(
 				!filtered ? "" : shown === 0 ? "No results" : `${shown} of ${total} rows`,
@@ -607,10 +1741,6 @@ export class CsvView extends FileView {
 
 	addColumn(): void {
 		this.grid?.addColumn();
-	}
-
-	addRowAtEnd(): void {
-		this.grid?.addRowAtEnd();
 	}
 
 	addColumnAtEnd(): void {

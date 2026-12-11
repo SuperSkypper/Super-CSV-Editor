@@ -12,8 +12,15 @@ withGrid(() => {
 			onChange() {}, getSourcePath() { return "Logs Archive.csv"; },
 			getColumnWidthLimits() { return { autoFit: true, min: 20, max: 350 }; },
 		});
-		grid.loadText([header, ...rows].join("\n"), ",", false, limit, false, query,
-			["TYPE", "PLAT", "PROJECT & MEDIA", "NOTE"]);
+		grid.loadText([header, ...rows].join("\n"), ",", {
+			showStatus: false,
+			view: { selected: {
+				name: "Logs",
+				limit: limit ?? undefined,
+				hiddenColumns: ["TYPE", "PLAT", "PROJECT & MEDIA", "NOTE"].map(header => ({ header, occurrence: 1 })),
+			} },
+		});
+		grid.setFilter(query);
 		return {
 			grid,
 			width: () => parseFloat(container.querySelector("col[data-col='1']").style.width),

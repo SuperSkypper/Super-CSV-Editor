@@ -41,10 +41,10 @@ withGrid(async () => {
 			delimiter: ",",
 			embedShowStatusBar: true,
 			embedShowAddButtons: true,
-			saveDelayMs: 300,
 		},
 		trackEmbed() {},
 		untrackEmbed() {},
+		async saveView() { return false; },
 	};
 	const file = { path: "x.csv", name: "x.csv", basename: "x", extension: "csv" };
 
@@ -60,7 +60,7 @@ withGrid(async () => {
 	container.className = "internal-embed";
 	contentDOM.appendChild(container);
 
-	const embed = new CsvEmbedComponent(container, plugin, file, { rowLimit: null });
+	const embed = new CsvEmbedComponent(container, plugin, file);
 	await embed.loadFile();
 
 	const cell = window.__cell(container, 0, 0);
@@ -85,6 +85,9 @@ withGrid(async () => {
 		cell ? wouldSelect(contentDOM, cell) === true : false,
 	);
 	container.classList.add("interactive-child");
+	check("the embed can still show both add strips", !!container.querySelector(".super-csv-editor-add-row") && !!container.querySelector(".super-csv-editor-add-col"));
+	embed.applySettings({ showStatus: true, showAddButtons: false });
+	check("hiding embed add strips also removes their column", !container.querySelector(".super-csv-editor-add-row, .super-csv-editor-add-col, .is-ghost-col"));
 
 	if (embed.grid) embed.grid.dispose();
 	return { results };

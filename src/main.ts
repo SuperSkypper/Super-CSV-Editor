@@ -1,8 +1,8 @@
 import { invalidateEmbedFile } from "./ui/embedDocument.ts";
 import {
-	FileView,
 	Notice,
 	Plugin,
+	parseLinktext,
 	type App,
 	type EventRef,
 	type TAbstractFile,
@@ -11,18 +11,18 @@ import {
 } from "obsidian";
 import { linkRename, retryRenameAccess, rewriteCsvLinks } from "./ui/renameLinks.ts";
 import { detectDelimiter } from "./parser/detect.ts";
+import { CsvSaveQueue, type CsvSource } from "./ui/saveQueue.ts";
 import { CsvView, CSV_VIEW_TYPE } from "./ui/view.ts";
 import { SuperCsvSettingTab } from "./settings.ts";
 import { isCsvPath, CSV_EXTENSION } from "./ui/guard.ts";
 import { CsvEmbedComponent, type EmbedRegistry } from "./ui/embed.ts";
-import { parseRowLimit } from "./ui/embedParams.ts";
+import { csvViewFragment } from "./parser/savedViews.ts";
 import { NEW_CSV_CONTENT, untitledCsvPath } from "./ui/csvPath.ts";
 import { MIN_COLUMN_WIDTH } from "./ui/columns.ts";
 
 export interface SuperCsvSettings {
 	/** "auto" guesses the delimiter from the file contents. */
 	delimiter: string;
-	saveDelayMs: number;
 	/** Whether columns auto-fit to their content width (up to maxColumnWidth). */
 	autoFitColumns: boolean;
 	/** Minimum column width in pixels. */
@@ -37,6 +37,7 @@ export interface SuperCsvSettings {
 	embedShowAddButtons: boolean;
 	/** Whether an embed shows the rows/columns/delimiter readout. */
 	embedShowStatusBar: boolean;
+	showLinkedMentions: boolean;
 }
 
 /** "add-row" → "Add row", so command names stay consistent. */
@@ -48,7 +49,6 @@ function humanize(id: string): string {
 
 const DEFAULT_SETTINGS: SuperCsvSettings = {
 	delimiter: "auto",
-	saveDelayMs: 400,
 	autoFitColumns: true,
 	minColumnWidth: MIN_COLUMN_WIDTH,
 	maxColumnWidth: 0,
@@ -56,6 +56,7 @@ const DEFAULT_SETTINGS: SuperCsvSettings = {
 	// add-row strip is a full-view affordance.
 	embedShowAddButtons: false,
 	embedShowStatusBar: false,
+	showLinkedMentions: true,
 };
 
 /**
@@ -65,7 +66,7 @@ const DEFAULT_SETTINGS: SuperCsvSettings = {
  */
 interface PluginRegistry {
 	disablePlugin(id: string): Promise<void>;
-	enablePlugin(id: string): Promise<void>;
+	enablePlugin(id: string): Promise<boolean | void>;
 }
 
 /**
@@ -95,15 +96,16 @@ interface RecentFilesOptions {
 export default class SuperCsvEditorPlugin extends Plugin {
 	settings!: SuperCsvSettings;
 	private renameQueue = Promise.resolve();
-	private pending = new Map<string, number>();
+	private saveQueue!: CsvSaveQueue;
 	private repaintLinksTimer: number | null = null;
+	private restarting = false;
+	private unloading = false;
 
 	async onload(): Promise<void> {
-		const loaded = (await this.loadData()) as unknown;
-		this.settings = {
-			...DEFAULT_SETTINGS,
-			...(loaded as Partial<SuperCsvSettings> | null ?? {}),
-		};
+		const loaded = (await this.loadData()) as (Partial<SuperCsvSettings> & { saveDelayMs?: number }) | null;
+		if (loaded) delete loaded.saveDelayMs;
+		this.settings = { ...DEFAULT_SETTINGS, ...loaded };
+		this.saveQueue = new CsvSaveQueue(this.app.vault, message => { new Notice(message); });
 		await this.saveData(this.settings);
 
 		this.registerView(CSV_VIEW_TYPE, (leaf) => new CsvView(leaf, this));
@@ -112,6 +114,7 @@ export default class SuperCsvEditorPlugin extends Plugin {
 		// CSV files open in the grid rather than the raw text editor.
 		this.registerExtensions(["csv"], CSV_VIEW_TYPE);
 		this.patchRecentFiles();
+		this.registerCsvViewLinks();
 
 		this.registerCommands();
 
@@ -230,15 +233,33 @@ export default class SuperCsvEditorPlugin extends Plugin {
 			this.registeredEmbedExtension = true;
 			registry.registerExtension("csv", (context, file, subPath) => {
 				return new CsvEmbedComponent(context.containerEl, this, file, {
-					// Obsidian splits the linktext on the first "|", so `![[f.csv|5]]`
-					// arrives as the container's `alt`, not as a parameter.
-					rowLimit: parseRowLimit(context.containerEl.getAttr("alt")),
-					filter: subPath,
+					subpath: subPath,
 					sourcePath: context.sourcePath,
 				});
 			});
 		}
 
+	}
+
+	/** Keep Obsidian's native link routing and pass the CSV view through its open state. */
+	private registerCsvViewLinks(): void {
+		const workspace: { openLinkText: App["workspace"]["openLinkText"] } = this.app.workspace;
+		const open = workspace.openLinkText;
+		const openCsvView: typeof open = (linktext, sourcePath, newLeaf, openViewState) => {
+			const { path, subpath } = parseLinktext(linktext);
+			const fragment = csvViewFragment(subpath);
+			if (!fragment || !path || (!isCsvPath(path) && !isCsvPath(this.app.metadataCache.getFirstLinkpathDest(path, sourcePath)?.path ?? ""))) {
+				return open.call(workspace, linktext, sourcePath, newLeaf, openViewState);
+			}
+			return open.call(workspace, path, sourcePath, newLeaf, {
+				...openViewState,
+				state: { ...openViewState?.state, csvViewFragment: fragment, csvSourcePath: sourcePath },
+			});
+		};
+		workspace.openLinkText = openCsvView;
+		this.register(() => {
+			if (workspace.openLinkText === openCsvView) workspace.openLinkText = open;
+		});
 	}
 
 	/** Every embed currently on screen, so a settings toggle can reach them. */
@@ -269,6 +290,10 @@ export default class SuperCsvEditorPlugin extends Plugin {
 	}
 
 	/** Re-renders open views and embeds so new column width limits take effect immediately. */
+	applyLinkedMentionsSetting(): void {
+		for (const view of this.views()) view.applyLinkedMentionsSetting();
+	}
+
 	applyColumnWidthSettings(): void {
 		this.refreshOpenGrids();
 	}
@@ -322,43 +347,45 @@ export default class SuperCsvEditorPlugin extends Plugin {
 	 * restart never discards the last cell the user typed.
 	 */
 	async restartPlugin(): Promise<void> {
-		await this.flushPendingSaves();
-
-		// Remember the CSV files currently open so they can be re-opened after
-		// the plugin reloads, instead of dropping the user on the file explorer.
-		const openPaths = this.app.workspace
-			.getLeavesOfType(CSV_VIEW_TYPE)
-			.map((leaf) => (leaf.view as FileView).file?.path)
-			.filter((path): path is string => typeof path === "string");
-
+		if (this.restarting) return;
+		this.restarting = true;
 		const registry = this.app as App & {
 			plugins: PluginRegistry;
 			setting?: SettingsManager;
 		};
 		const { id } = this.manifest;
-		await registry.plugins.disablePlugin(id);
-		// Let the unload/load cycle settle before the plugin is enabled again.
-		await new Promise((resolve) => window.setTimeout(resolve, 100));
-		await registry.plugins.enablePlugin(id);
-
-		// Re-open the CSVs the user had open, now on the fresh view type.
-		for (const path of openPaths) {
-			void this.app.workspace.openLinkText(path, "", false, {
-				eState: { type: CSV_VIEW_TYPE },
-			});
-		}
-
-		// Put the user back on this plugin's settings tab. Disabling the plugin
-		// closed it, and neither `enablePlugin` nor Obsidian brings it back, so
-		// the restart looked like it kicked them out of Settings. Done last (the
-		// CSV views above may grab focus) and on a short delay so `enablePlugin`
-		// has finished registering the tab again.
-		window.setTimeout(() => {
+		const tabs = this.app.workspace.getLeavesOfType(CSV_VIEW_TYPE).map(leaf => ({
+			leaf,
+			state: leaf.getViewState(),
+		}));
+		try {
+			if (!await this.flushPendingSaves()) {
+				new Notice("The plugin could not restart because a CSV still has unsaved edits.");
+				return;
+			}
+			// Keep the leaves in place while closing their views. Obsidian reacts
+			// to view registration changes by reloading matching leaves itself.
+			for (const { leaf } of tabs) await leaf.setViewState({ type: "empty" });
+			await registry.plugins.disablePlugin(id);
+			if (await registry.plugins.enablePlugin(id) === false) {
+				throw new Error("Obsidian could not enable the plugin.");
+			}
+			for (const { leaf, state } of tabs) {
+				if (leaf.getViewState().type === "empty") await leaf.setViewState(state);
+			}
 			registry.setting?.open?.();
 			registry.setting?.openTabById?.(id);
-		}, 100);
-
-		new Notice("Plugin restarted");
+			new Notice("Plugin restarted");
+		} catch (error) {
+			for (const { leaf, state } of tabs) {
+				if (leaf.getViewState().type === "empty") {
+					await leaf.setViewState(state).catch(() => {});
+				}
+			}
+			new Notice(`Could not restart the plugin: ${error instanceof Error ? error.message : String(error)}`);
+		} finally {
+			this.restarting = false;
+		}
 	}
 
 	private registerCommands(): void {
@@ -464,9 +491,8 @@ export default class SuperCsvEditorPlugin extends Plugin {
 	/**
 	 * Re-reads a CSV that changed on disk, into every view and embed showing it.
 	 *
-	 * Only CSVs are considered, and a grid holding unsaved edits is skipped
-	 * (the save queue will push the user's version back out, which is the right
-	 * resolution for an edit-vs-external conflict).
+	 * Only CSVs are considered. A grid holding unsaved edits keeps them in place,
+	 * and the save queue checks whether the data on disk has changed.
 	 */
 	private async reloadFileFromDisk(file: TFile): Promise<void> {
 		if (!isCsvPath(file.path)) return;
@@ -512,63 +538,24 @@ export default class SuperCsvEditorPlugin extends Plugin {
 		return first ? (first.view as CsvView) : undefined;
 	}
 
-	private async flushPendingSaves(): Promise<void> {
-		for (const timer of this.pending.values()) window.clearTimeout(timer);
-		this.pending.clear();
-		for (const view of this.views()) {
-			await this.saveView(view);
-		}
+	private async flushPendingSaves(): Promise<boolean> {
+		const views = this.views();
+		for (const view of views) view.commitPendingEdit();
+		const embeds = Array.from(this.liveEmbeds, embed => embed.flushPendingEdits());
+		await Promise.all(views.map(view => this.saveView(view)));
+		return (await Promise.all(embeds)).every(Boolean) && views.every(view => !view.isDirty());
 	}
 
-	/** Debounced: rapid edits collapse into a single vault write. */
 	requestSave(view: CsvView): void {
-		const file = view.file;
-		if (!file) return;
-		const existing = this.pending.get(file.path);
-		if (existing) window.clearTimeout(existing);
-		this.pending.set(
-			file.path,
-			window.setTimeout(() => {
-				this.pending.delete(file.path);
-				void this.saveView(view);
-			}, this.settings.saveDelayMs),
-		);
+		if (!this.unloading) void this.saveView(view);
 	}
 
-	/**
-	 * Writes through Obsidian's own vault API, keeping the undo stack, sync and
-	 * any open collaboration consistent with the rest of the app.
-	 *
-	 * The extension check is the last guard before a write. The view is a
-	 * FileView, so a bug anywhere above could hand it a note; without this the
-	 * note would be serialised as CSV and its frontmatter destroyed.
-	 */
-	async saveView(view: CsvView): Promise<boolean> {
-		const file = view.file;
-		if (!file || !isCsvPath(file.path)) return false;
-		if (!view.isDirty()) return false;
-		const data = view.getViewData();
-		try {
-			await this.app.vault.modify(file, data);
-		} catch (error) {
-			// A write can fail for reasons outside the plugin: the file is locked
-			// by another program, the drive is offline, a sync client holds it.
-			// Swallowing that leaves the user believing their edit is saved when
-			// the bytes never reached disk.
-			new Notice(
-				`Could not save ${file.name}: ${
-					error instanceof Error ? error.message : String(error)
-				}`,
-			);
-			return false;
-		}
-		// The baseline moves only after the write actually landed, and only if
-		// the grid has not moved on since — see markSaved.
-		view.markSaved(data);
-		return true;
+	saveView(source: CsvSource): Promise<boolean> {
+		return this.saveQueue.save(source);
 	}
 
 	onunload(): void {
+		this.unloading = true;
 		if (this.repaintLinksTimer !== null) {
 			window.clearTimeout(this.repaintLinksTimer);
 			this.repaintLinksTimer = null;
@@ -580,10 +567,7 @@ export default class SuperCsvEditorPlugin extends Plugin {
 			registry.unregisterExtension("csv");
 			this.registeredEmbedExtension = false;
 		}
-		// Best-effort flush so a debounced edit is not lost when the plugin is
-		// disabled or reloaded inside the save-delay window. `onunload` is
-		// synchronous, so the write cannot be awaited, but it is started here
-		// instead of being cancelled by the timer clear.
+		// Obsidian does not await onunload, so start flushing queued edits here.
 		void this.flushPendingSaves();
 	}
 }

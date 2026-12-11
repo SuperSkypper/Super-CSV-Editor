@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { acquireEmbedFile, invalidateEmbedFile, releaseEmbedFile } from "./embedDocument.ts";
 import { setCell } from "../parser/table.ts";
 
-it("shares reads, parsing and sorting while isolating cell edits and releasing the last reference", async () => {
+it("shares reads and parsing while isolating cell edits and releasing the last reference", async () => {
 	const file = { path: "log.csv" };
 	const first = acquireEmbedFile(file);
 	const second = acquireEmbedFile(file);
@@ -15,12 +15,9 @@ it("shares reads, parsing and sorting while isolating cell edits and releasing t
 	const [a, b] = await Promise.all([first.document("auto", read), second.document("auto", read)]);
 	assert.equal(reads, 1);
 	assert.equal(a, b);
-	const sort = { column: "id", direction: "asc" } as const;
-	const table = a.tableFor(sort);
-	assert.equal(table, b.tableFor(sort));
-	assert.deepEqual(setCell(table, 0, 1, "new").rows[0], ["1", "new"]);
-	assert.deepEqual(b.tableFor(sort).rows[0], ["1", "a"]);
-	assert.deepEqual(a.tableFor().rows[0], ["2", "b"]);
+	assert.equal(a.table, b.table);
+	assert.deepEqual(setCell(a.table, 0, 1, "new").rows[0], ["2", "new"]);
+	assert.deepEqual(b.table.rows[0], ["2", "b"]);
 	releaseEmbedFile(file);
 	assert.equal(await second.document("auto", read), a);
 	releaseEmbedFile(file);

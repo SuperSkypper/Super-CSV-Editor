@@ -4,6 +4,7 @@
 // reproducible outside the app.
 const path = require("node:path");
 const Module = require("node:module");
+const assert = require("node:assert/strict");
 
 const mock = require("./obsidian-mock.cjs");
 
@@ -44,6 +45,7 @@ const app = {
 		activeLeaf: null,
 		getMostRecentLeaf() { return app.workspace.__recentLeaf ?? null; },
 		getLeavesOfType() { return []; },
+		getActiveViewOfType(type) { return this.activeLeaf?.view instanceof type ? this.activeLeaf.view : null; },
 		openLinkText(...args) { app.__opens.push(args); return Promise.resolve(); },
 		revealLeaf() {},
 		getRightLeaf() { return { openFile: () => Promise.resolve() }; },
@@ -165,13 +167,14 @@ globalThis.window = {
 	removeEventListener() {},
 };
 
-// package.json declares "type": "module", but the built bundle is CommonJS, so
-// it is loaded from a .cjs copy.
+// Evaluate the CommonJS production bundle without overwriting the fixture on disk.
 const fs = require("node:fs");
 const bundleSrc = path.resolve(__dirname, "..", "..", "main.js");
 const bundlePath = path.resolve(__dirname, "bundle.cjs");
-fs.writeFileSync(bundlePath, fs.readFileSync(bundleSrc));
-const mod = require(bundlePath);
+const compiled = new Module(bundlePath, module);
+compiled.filename = bundlePath;
+compiled._compile(fs.readFileSync(bundleSrc, "utf8"), bundlePath);
+const mod = compiled.exports;
 const PluginClass = mod.default ?? mod;
 
 const instance = new PluginClass(app, { id: "super-csv-editor", name: "Super CSV Editor" });
@@ -247,19 +250,14 @@ const instance = new PluginClass(app, { id: "super-csv-editor", name: "Super CSV
 	app.workspace.__recentLeaf = viewLeaf;
 	app.workspace.activeLeaf = viewLeaf;
 	const view = viewFactory(viewLeaf);
-	// onOpen runs BEFORE a file is assigned, then loadFile assigns it and calls
-	// onLoadFile — the real order, which is what let an empty title slip through.
+	viewLeaf.view = view;
+	// Obsidian opens the view before assigning its file.
 	await view.onOpen();
 	view.file = file;
 	await view.onLoadFile(file);
-	const viewStatus = view.contentEl.children.filter((c) => c.hasClass("super-csv-editor-status"));
-	console.log("status bar in full view:", viewStatus.length === 1 ? "ok (present)" : "FAIL");
-	console.log("view status text:", JSON.stringify(viewStatus[0]?.textContent ?? ""));
 
 	// ── The file menu a custom view must build for itself ───────────────────
-	// The tab's context menu and the pane's "more options" button both call
-	// onPaneMenu. A custom FileView has no file actions of its own, so without
-	// this override the CSV menu offered only "Close".
+	// The editable file view supplies the header editor and file menu.
 	console.log("--- file menu ---");
 	const menu = new mock.Menu();
 	view.onPaneMenu(menu, "tab-header");
@@ -274,23 +272,9 @@ const instance = new PluginClass(app, { id: "super-csv-editor", name: "Super CSV
 	menu.items.find((i) => i.title === "Rename")?.callback?.();
 	console.log("rename item prompts for a rename:", app.__promptRename.includes(file.path) ? "ok" : "FAIL");
 
-	// ── The editable title, driven for real ─────────────────────────────────
-	// A markdown note gets an inline title for free; the CSV view builds its
-	// own. Typing a new name and blurring must rename the file in place.
-	console.log("--- editable title ---");
-	const titleEl = view.contentEl.children.find((c) => c.hasClass("inline-title"));
-	console.log("editable title present:", titleEl ? "ok" : "FAIL");
-	console.log("title shows the file name:", titleEl?.getText() === "logs" ? "ok" : "FAIL", JSON.stringify(titleEl?.getText()));
-	if (titleEl) {
-		titleEl.setText("summary");
-		titleEl.dispatch("blur", {});
-		await new Promise((resolve) => setTimeout(resolve, 0));
-		console.log(
-			"blur renames the file:",
-			app.__renames.some((r) => r.to === "summary.csv") ? "ok" : "FAIL",
-			JSON.stringify(app.__renames),
-		);
-	}
+	console.log("tab shows the full file name:", view.getDisplayText() === file.name ? "ok" : "FAIL");
+	console.log("tab uses the table icon:", view.getIcon() === "table" ? "ok" : "FAIL");
+	console.log("header title is editable:", view.titleEl?.contentEditable === "true" ? "ok" : "FAIL");
 
 	// A freshly opened grid must not pre-select a cell. A highlight the user
 	// never asked for reads as an edit target and gets copied or cleared by a
@@ -300,6 +284,8 @@ const instance = new PluginClass(app, { id: "super-csv-editor", name: "Super CSV
 		for (const c of el.children ?? []) walkDom(c, out);
 		return out;
 	};
+	const viewCount = walkDom(view.contentEl).filter((c) => c.hasClass("super-csv-editor-view-count"));
+	assert.equal(viewCount.length, 1);
 	const highlighted = (root) =>
 		walkDom(root).filter((e) => e.hasClass("is-selected") || e.hasClass("is-focused")).length;
 	console.log("no cell pre-selected in the full view:", highlighted(view.contentEl) === 0 ? "ok" : "FAIL");
@@ -322,7 +308,7 @@ const instance = new PluginClass(app, { id: "super-csv-editor", name: "Super CSV
 	console.log("scope binds Mod+F:", scopeKeys.includes("f") ? "ok" : "FAIL", JSON.stringify(scopeKeys));
 	if (scope) {
 		const row = walkDom(view.contentEl).find((e) => e.hasClass("super-csv-editor-search"));
-		const button = walkDom(view.contentEl).find((e) => e.hasClass("super-csv-editor-search-button"));
+		const button = walkDom(view.contentEl).find((e) => e.getAttribute("aria-label") === "Search this sheet");
 		console.log("search row starts hidden:", row && row.hasClass("is-hidden") ? "ok" : "FAIL");
 		// The toolbar button toggles the row, rather than only ever opening it.
 		button?.dispatch("click", {});
@@ -456,23 +442,49 @@ const instance = new PluginClass(app, { id: "super-csv-editor", name: "Super CSV
 	// reopen the Settings modal on this plugin's tab; otherwise the restart
 	// looks like it dumped the user out of the settings screen.
 	app.__events.length = 0;
+	const fixtureStates = [{ type: "super-csv-editor-view", state: { file: csvPath }, pinned: true }, { type: "super-csv-editor-view", state: { file: csvPath }, active: true }];
+	let stored = csvText;
+	app.vault.process = async (_file, update) => {
+		app.__events.push("save");
+		stored = update(stored);
+		return stored;
+	};
+	const savedTabs = fixtureStates.map((original, index) => {
+		let state = original;
+		return {
+			view: index === 0 ? view : {},
+			getViewState: () => state,
+			async setViewState(next) {
+				app.__events.push(`tab:${index}:${next.type}`);
+				await Promise.resolve();
+				state = next;
+			},
+		};
+	});
+	app.workspace.getLeavesOfType = type => type === "super-csv-editor-view" ? savedTabs.filter(tab => tab.getViewState().type === type) : [];
+	view.grid.setFocus({ row: 0, col: 0 });
+	view.editFocusedCell();
+	assert.ok(view.grid.editor);
+	view.grid.editor.value = "saved before restart";
+	const previousOpens = app.__opens.length;
+	await Promise.all([instance.restartPlugin(), instance.restartPlugin()]);
+	assert.deepEqual(app.__events, [
+		"save", "tab:0:empty", "tab:1:empty", "disable:super-csv-editor", "enable:super-csv-editor",
+		"tab:0:super-csv-editor-view", "tab:1:super-csv-editor-view", "setting:open", "setting:tab:super-csv-editor",
+	]);
+	assert.deepEqual(savedTabs.map(tab => tab.getViewState()), fixtureStates);
+	assert.match(stored, /saved before restart/);
+	assert.equal(app.__opens.length, previousOpens);
+	app.__events.length = 0;
+	app.vault.process = async () => { throw new Error("Write unavailable"); };
+	view.editFocusedCell();
+	assert.ok(view.grid.editor);
+	view.grid.editor.value = "keep this unsaved change";
 	await instance.restartPlugin();
-	await new Promise((resolve) => setTimeout(resolve, 300));
-	console.log("--- restart ---");
-	console.log(
-		"settings modal reopened:",
-		app.__events.includes("setting:open") ? "ok" : "FAIL",
-	);
-	console.log(
-		"settings tab restored:",
-		app.__events.includes("setting:tab:super-csv-editor") ? "ok" : "FAIL",
-	);
-	console.log(
-		"disable/enable cycle ran:",
-		app.__events.includes("disable:super-csv-editor") && app.__events.includes("enable:super-csv-editor")
-			? "ok"
-			: "FAIL",
-	);
+	assert.deepEqual(app.__events, []);
+	assert.equal(view.isDirty(), true);
+	assert.match(view.getViewData(), /keep this unsaved change/);
+	console.log("restart saves an active cell editor, restores each original tab once, and aborts on a write failure: ok");
 
 	// ── CSVs in the Quick Switcher's recents ────────────────────────────────
 	// The mock only returns the CSV when non-image attachments are requested,

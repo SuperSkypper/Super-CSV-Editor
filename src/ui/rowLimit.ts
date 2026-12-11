@@ -7,9 +7,7 @@
  * clamp what is DRAWN and where focus may go; the parsed table keeps every row
  * and is what gets written back.
  */
-import type { RowLimit } from "./embedParams.ts";
-
-export type { RowLimit };
+export type RowLimit = number | null;
 
 /** How many rows the grid may draw, given the limit. */
 export function visibleRowCount(total: number, limit: RowLimit): number {
