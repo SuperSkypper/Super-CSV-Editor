@@ -202,8 +202,7 @@ export function mountButtonEditor(
 						const field = details.createEl("label", { text: "Date format" });
 						const format = field.createEl("input", {
 							value: step?.kind === "now" ? step.format ?? "" : "",
-							// eslint-disable-next-line obsidianmd/ui/sentence-case -- Date-format tokens are case-sensitive.
-							attr: { type: "text", placeholder: "YYYY-MM-DD[T]HH:mm:ss", spellcheck: "false", autocapitalize: "off" },
+							attr: { type: "text", placeholder: "Use the default format", spellcheck: "false", autocapitalize: "off" },
 						});
 						const preview = details.createDiv({ cls: "super-csv-editor-view-width-hint" });
 						const showPreview = () => preview.setText(`Preview: ${formatButtonTimestamp(Date.now(), format.value.trim())}`);

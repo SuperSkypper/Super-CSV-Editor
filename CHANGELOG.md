@@ -1,3 +1,10 @@
+# Changelog - v0.0.9
+
+## Compatibility fixes
+
+- Apply grid sizing and positioning through Obsidian's styling API.
+- Use a sentence-case placeholder in the row button's date format field without changing how custom formats work.
+
 # Changelog - v0.0.8
 
 ## Saved views

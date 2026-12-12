@@ -2580,7 +2580,7 @@ private clearSelection(): void {
 		// first cell of every row. Without a matching <col> every data column
 		// would shift one band left under table-layout: fixed.
 		const gutter = this.gutterWidth();
-		if (gutter) group.createEl("col").style.width = `${gutter}px`;
+		if (gutter) group.createEl("col").setCssProps({ width: `${gutter}px` });
 
 		const limits = this.columnWidthLimits();
 		const autoFit = limits?.autoFit ?? true;
@@ -2589,7 +2589,7 @@ private clearSelection(): void {
 		const sizeColumn = (col: number, desiredWidth: number) => {
 			const width = clampColumnWidth(desiredWidth, limits);
 			const column = group.createEl("col", { attr: { "data-col": String(col) } });
-			column.style.width = `${width}px`;
+			column.setCssProps({ width: `${width}px` });
 			if (col === stretch) column.setAttribute("data-fill-remaining", "");
 			minimumWidth += width;
 		};
@@ -2654,7 +2654,7 @@ private clearSelection(): void {
 			host.remove();
 		}
 
-		if (this.showAddButtons) group.createEl("col").style.width = `${GHOST_COLUMN_WIDTH}px`;
+		if (this.showAddButtons) group.createEl("col").setCssProps({ width: `${GHOST_COLUMN_WIDTH}px` });
 		if (stretch !== undefined) table.setCssProps({ "min-width": `${minimumWidth}px` });
 		else if (this.fillSlack) {
 			group.createEl("col");
@@ -2700,11 +2700,11 @@ private clearSelection(): void {
 			// become a control the user cannot see or click.
 			const visible = scrollBox.clientWidth;
 			const width = visible > 0 ? Math.min(contentWidth, visible) : contentWidth;
-			bar.style.width = `${width}px`;
+			bar.setCssProps({ width: `${width}px` });
 			// The bar sits under the table inside a scrollable parent; pinning it
 			// to the scroll offset keeps it under the columns the user is
 			// looking at instead of drifting with the table.
-			bar.style.transform = `translateX(${scrollBox.scrollLeft}px)`;
+			bar.setCssProps({ transform: `translateX(${scrollBox.scrollLeft}px)` });
 		};
 		pin();
 		// Measure again after layout settles. `render()` calls this before the
@@ -2766,7 +2766,7 @@ private clearSelection(): void {
 			// result is a content offset the strip can be absolutely positioned by.
 			const left =
 				ghostCell.getBoundingClientRect().left - wrap.getBoundingClientRect().left;
-			strip.style.left = `${Math.max(left, 0)}px`;
+			strip.setCssProps({ left: `${Math.max(left, 0)}px` });
 		};
 		this.repinAddColumn = pin;
 		pin();
@@ -2821,7 +2821,7 @@ private clearSelection(): void {
 	private applyColumnWidth(col: number, width: number): void {
 		const el = this.containerEl.querySelector<HTMLElement>(this.colSelector(col));
 		if (el) {
-			el.style.width = `${width}px`;
+			el.setCssProps({ width: `${width}px` });
 			const table = el.closest("table");
 			if (table && this.stretchedColumn() !== undefined) {
 				const total = Array.from(table.querySelectorAll<HTMLTableColElement>("colgroup col")).reduce((sum, column) => sum + (Number.parseFloat(column.style.width) || 0), 0);
@@ -2866,16 +2866,15 @@ private clearSelection(): void {
 				ghost.addClass("super-csv-editor-col-ghost");
 				const rect = cell.getBoundingClientRect();
 				const host = this.containerEl.getBoundingClientRect();
-				ghost.style.width = `${rect.width}px`;
+				ghost.setCssProps({ width: `${rect.width}px` });
 				// The container does not scroll (scrolling lives on
 				// .super-csv-editor-scroll), so the ghost's position is measured
 				// relative to the container itself.
-				ghost.style.left = `${rect.left - host.left}px`;
-				ghost.style.top = `${rect.top - host.top}px`;
+				ghost.setCssProps({ left: `${rect.left - host.left}px`, top: `${rect.top - host.top}px` });
 				this.containerEl.appendChild(ghost);
 			}
 			if (ghost) {
-				ghost.style.transform = `translate(${dx}px, 0)`;
+				ghost.setCssProps({ transform: `translate(${dx}px, 0)` });
 			}
 			if (indicator) {
 				indicator.remove();
