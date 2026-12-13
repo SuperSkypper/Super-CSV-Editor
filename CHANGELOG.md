@@ -1,3 +1,9 @@
+# Changelog - v0.0.10
+
+## Bug fixes
+
+- Save CSV edits, saved Views, and renamed links atomically on desktop. If a save is interrupted or the file changes during a save, the existing CSV and its saved Views are preserved.
+
 # Changelog - v0.0.9
 
 ## Compatibility fixes
