@@ -1,3 +1,4 @@
+import { processCsv } from "./ui/processCsv.ts";
 import { invalidateEmbedFile } from "./ui/embedDocument.ts";
 import {
 	Notice,
@@ -198,7 +199,7 @@ export default class SuperCsvEditorPlugin extends Plugin {
 								const text = await read;
 								const lower = text.toLowerCase();
 								if (!lower.includes(oldName) && !lower.includes(quotedName)) return;
-								if (update(text) !== text) await vault.process(csv, update);
+								if (update(text) !== text) await processCsv(vault, csv, update);
 							}, ms => new Promise(resolve => window.setTimeout(resolve, ms)));
 						} catch (error) {
 							new Notice(`Could not update links in ${csv.path} after renaming ${oldPath}. ${String(error)}`);

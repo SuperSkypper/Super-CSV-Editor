@@ -1,4 +1,5 @@
-import type { TFile, Vault } from "obsidian";
+import type { TFile } from "obsidian";
+import { processCsv, type CsvWriteVault } from "./processCsv.ts";
 import { csvDataText, parseCsv, preserveCsvViews } from "../parser/csv.ts";
 import { isCsvPath } from "./guard.ts";
 
@@ -16,7 +17,7 @@ export class CsvSaveQueue {
 	private readonly saves = new WeakMap<TFile, Promise<boolean>>();
 
 	constructor(
-		private readonly vault: Pick<Vault, "process">,
+		private readonly vault: CsvWriteVault,
 		private readonly reportError: (message: string) => void,
 	) {}
 
@@ -42,7 +43,7 @@ export class CsvSaveQueue {
 		let saved: string;
 		source.setSaving(true);
 		try {
-			saved = await this.vault.process(file, current => {
+			saved = await processCsv(this.vault, file, current => {
 				if (current !== baseline &&
 					csvDataText(current, parseCsv(current, delimiter)) !== csvDataText(baseline, parseCsv(baseline, delimiter))) {
 					throw new Error("The CSV data changed in another view or on disk. Your edit is still in this view.");

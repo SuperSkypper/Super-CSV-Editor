@@ -1,3 +1,4 @@
+import { processCsv } from "./processCsv.ts";
 import {
 	EditableFileView,
 	Menu,
@@ -1019,7 +1020,7 @@ export class CsvView extends EditableFileView {
 		if (this.file !== file || !isCsvPath(file.path)) throw new Error("Reopen the CSV to change this view.");
 		const setting = this.plugin.settings.delimiter;
 		const selection: { name?: string } = {};
-		const text = await this.app.vault.process(file, current => {
+		const text = await processCsv(this.app.vault, file, current => {
 			const delimiter = setting === "auto" ? detectDelimiter(current) : setting;
 			const table = parseCsv(current, delimiter);
 			const views = configuredViews(table.savedViews);
