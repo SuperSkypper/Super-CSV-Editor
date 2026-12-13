@@ -277,7 +277,7 @@ withGrid(async () => {
 	stored = widthCsv;
 	Object.assign(plugin.settings, { autoFitColumns: true, minColumnWidth: 64, maxColumnWidth: 220 });
 	const widthView = await open();
-	const widths = view => [...view.contentEl.querySelectorAll("col[data-col]")].map(col => Number.parseFloat(col.style.width));
+	const widths = view => [...view.contentEl.querySelectorAll("col[data-col]")].map(col => Number.parseFloat(col.dataset.minWidth ?? col.style.width));
 	const defaultsBeforeWidth = widths(widthView);
 	const widthPicker = await openPicker(widthView);
 	button(widthPicker, "Configure view: View").click();

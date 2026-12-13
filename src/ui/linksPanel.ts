@@ -55,6 +55,7 @@ export class LinksPanel {
 		const path = this.sourcePath;
 
 		const incoming = path ? findBacklinks(this.app, path) : [];
+		this.root.toggleClass("is-empty", incoming.length === 0);
 
 		if (incoming.length === 0) {
 			this.host.createDiv({

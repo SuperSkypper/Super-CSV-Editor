@@ -1,3 +1,11 @@
+# Changelog - v0.0.11
+
+## Compatibility fixes
+
+- Let the final visible column fill the available width while preserving its measured minimum width.
+- Track column resizing and empty linked mentions with explicit state to reduce CSS selector work.
+- Adjust formula editor and button dialog styles for compatibility with older Obsidian versions.
+
 # Changelog - v0.0.10
 
 ## Bug fixes

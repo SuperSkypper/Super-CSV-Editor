@@ -258,7 +258,7 @@ const { DOM_SHIM, PAGE_HELPERS, buildBundle, PLAYWRIGHT, CHROME, BUNDLE } = requ
 		assert.ok(widthBounds.height >= 44 && widthBounds.x + widthBounds.width <= 320);
 		await maxWidth.fill("90");
 		await maxWidth.press("Enter");
-		await page.waitForFunction(() => document.querySelector('col[data-col="3"]')?.style.width === "90px");
+		await page.waitForFunction(() => document.querySelector('col[data-col="3"]')?.dataset.minWidth === "90");
 		await page.getByRole("button", { name: "Back to views" }).tap();
 		await page.getByRole("button", { name: "Original", exact: true }).tap();
 		assert.match(await viewPicker.textContent(), /Original/);

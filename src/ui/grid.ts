@@ -290,6 +290,7 @@ export class GridController implements CsvSource {
 	/** Set when a column-header drag actually moved; cleared on the next mouseup. */
 	private wasColumnDragged = false;
 	private manualWidths: ManualWidths = {};
+	private finishColumnResize?: () => void;
 	private readonly buttonWidths = new Map<string, number>();
 	private hiddenColumnTitles = new Set<string>();
 	private undoStack: CsvTable[] = [];
@@ -413,6 +414,7 @@ export class GridController implements CsvSource {
 	}
 
 	dispose(): void {
+		this.finishColumnResize?.();
 		this.stopDurationTimer();
 		this.detachKeydown?.();
 		this.detachKeydown = null;
@@ -1322,6 +1324,7 @@ export class GridController implements CsvSource {
 		this.detachAddColScroll = null;
 
 		this.recomputeFilter();
+		this.finishColumnResize?.();
 		container.empty();
 		container.addClass("super-csv-editor-container");
 		this.virtualRows?.dispose();
@@ -2589,8 +2592,12 @@ private clearSelection(): void {
 		const sizeColumn = (col: number, desiredWidth: number) => {
 			const width = clampColumnWidth(desiredWidth, limits);
 			const column = group.createEl("col", { attr: { "data-col": String(col) } });
-			column.setCssProps({ width: `${width}px` });
-			if (col === stretch) column.setAttribute("data-fill-remaining", "");
+			if (col === stretch) {
+				column.setAttribute("data-fill-remaining", "");
+				column.dataset.minWidth = String(width);
+			} else {
+				column.setCssProps({ width: `${width}px` });
+			}
 			minimumWidth += width;
 		};
 
@@ -2821,10 +2828,11 @@ private clearSelection(): void {
 	private applyColumnWidth(col: number, width: number): void {
 		const el = this.containerEl.querySelector<HTMLElement>(this.colSelector(col));
 		if (el) {
-			el.setCssProps({ width: `${width}px` });
+			if (el.hasAttribute("data-fill-remaining")) el.dataset.minWidth = String(width);
+			else el.setCssProps({ width: `${width}px` });
 			const table = el.closest("table");
 			if (table && this.stretchedColumn() !== undefined) {
-				const total = Array.from(table.querySelectorAll<HTMLTableColElement>("colgroup col")).reduce((sum, column) => sum + (Number.parseFloat(column.style.width) || 0), 0);
+				const total = Array.from(table.querySelectorAll<HTMLTableColElement>("colgroup col")).reduce((sum, column) => sum + (Number.parseFloat(column.dataset.minWidth ?? column.style.width) || 0), 0);
 				table.setCssProps({ "min-width": `${total}px` });
 			}
 		}
@@ -2948,14 +2956,25 @@ private clearSelection(): void {
 		let startX = 0;
 		let startWidth = 0;
 		let pointerId: number | undefined;
+		const body = cell.ownerDocument.body;
+		const finish = () => {
+			pointerId = undefined;
+			handle.removeClass("is-dragging");
+			this.finishColumnResize = undefined;
+			if (!body.querySelector(".super-csv-editor-resizer.is-dragging")) {
+				body.removeClass("super-csv-editor-col-resizing");
+			}
+		};
 
 		handle.addEventListener("pointerdown", event => {
-			if (event.button !== 0 || pointerId !== undefined) return;
+			if (event.button !== 0 || this.finishColumnResize) return;
 			event.preventDefault();
 			event.stopPropagation();
 			handle.setPointerCapture(event.pointerId);
 			pointerId = event.pointerId;
 			handle.addClass("is-dragging");
+			body.addClass("super-csv-editor-col-resizing");
+			this.finishColumnResize = finish;
 			const current = this.containerEl.querySelector<HTMLElement>(this.colSelector(col));
 			startX = event.clientX;
 			startWidth = this.stretchedColumn() === col ? cell.getBoundingClientRect().width : Number.parseFloat(current?.style.width ?? "") || MIN_COLUMN_WIDTH;
@@ -2968,8 +2987,7 @@ private clearSelection(): void {
 
 		handle.addEventListener("lostpointercapture", event => {
 			if (event.pointerId !== pointerId) return;
-			pointerId = undefined;
-			handle.removeClass("is-dragging");
+			finish();
 		});
 
 		handle.addEventListener("dblclick", (event) => {
