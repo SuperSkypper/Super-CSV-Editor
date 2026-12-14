@@ -139,6 +139,7 @@ export function mountOrderingControls(
 	onChange: (rules: ViewOrderRule[]) => void | Promise<void>,
 	onLayout?: () => void,
 	presentation?: (col: number) => ReturnType<typeof columnPresentation>,
+	columnOptions?: { value: string; label: string; index: number }[],
 ): void {
 	let rules = initial;
 	let dragged: { index: number; row: HTMLElement } | undefined;
@@ -148,7 +149,10 @@ export function mountOrderingControls(
 	let addingSort = false;
 	const { headers, rows } = table;
 	const describe = presentation ?? ((col: number) => columnPresentation(rows, col));
-	const columns = headers.flatMap((value, index) => viewColumn(headers, value) === index ? [{ value, label: columnLabel(value, index), icon: describe(index).icon }] : []);
+	const choices = columnOptions ?? headers.flatMap((value, index) =>
+		viewColumn(headers, value) === index ? [{ value, label: columnLabel(value, index), index }] : []);
+	const columns = choices.map(choice => ({ ...choice, icon: describe(choice.index).icon }));
+	const columnsByValue = new Map(columns.map(column => [column.value, column]));
 	const controls = container.createEl("fieldset", { cls: "super-csv-editor-order-controls" });
 	controls.createEl("legend", { text: kind === "sort" ? "Sort by" : "Group by" });
 	const list = controls.createDiv({ cls: "super-csv-editor-order-list" });
@@ -263,9 +267,8 @@ export function mountOrderingControls(
 				});
 			}
 			const selects = row.createDiv({ cls: "super-csv-editor-order-selects" });
-			const selected = rule ? viewColumn(headers, rule.column) : -1;
-			const column = selected < 0 ? undefined : describe(selected);
-			const type = kind === "sort" ? column?.type ?? "text" : "text";
+			const column = rule ? columnsByValue.get(rule.column) : undefined;
+			const type = kind === "sort" && column ? describe(column.index).type : "text";
 			const available = columns.filter(candidate => candidate.value === rule?.column || !rules.some(other => other.column === candidate.value));
 			const placeholder = rule ? `Unavailable: ${rule.column}` : "Property";
 			const button = selects.createEl("button", { cls: "super-csv-editor-order-column", attr: {
@@ -275,7 +278,7 @@ export function mountOrderingControls(
 			if (column) {
 				setIcon(button.createSpan({ cls: "super-csv-editor-order-column-icon", attr: { "aria-hidden": "true" } }), column.icon);
 			}
-			button.createSpan({ cls: "super-csv-editor-order-column-label", text: selected < 0 ? placeholder : columnLabel(headers[selected]!, selected) });
+			button.createSpan({ cls: "super-csv-editor-order-column-label", text: column?.label ?? placeholder });
 			setIcon(button.createSpan({ cls: "super-csv-editor-view-picker-chevron", attr: { "aria-hidden": "true" } }), "chevrons-up-down");
 			button.addEventListener("click", () => picker.open(button, available, rule?.column, column => {
 				update({ column, direction: rule?.direction ?? "asc" }, `column-${index}`);

@@ -637,7 +637,8 @@ export class CsvView extends EditableFileView {
 	}
 
 	private buildOrderingMenu(parent: HTMLElement, kind: OrderingKind, label: string, icon: string): void {
-		const menu = parent.createEl("details", { cls: "super-csv-editor-order-menu super-csv-editor-view-transform" });
+		const menu = parent.createEl("details", { cls: "super-csv-editor-order-menu" });
+		menu.toggleClass("super-csv-editor-view-transform", kind === "group");
 		const summary = menu.createEl("summary", { cls: "clickable-icon super-csv-editor-search-button", attr: { "aria-label": label, title: label } });
 		if (kind === "sort") this.sortButton = summary;
 		setIcon(summary, icon);
@@ -651,13 +652,21 @@ export class CsvView extends EditableFileView {
 			const file = this.file;
 			const table = this.grid?.getTable();
 			const selected = this.currentView();
-			if (!file || !table || !selected) {
+			const fileSort = kind === "sort" && this.activeViewName === ORIGINAL_VIEW;
+			if (!file || !table || (!selected && !fileSort)) {
 				menu.open = false;
 				return;
 			}
 			if (this.openOrderingMenu && this.openOrderingMenu !== menu) this.openOrderingMenu.open = false;
 			this.openOrderingMenu = menu;
 			panel.empty();
+			if (!selected) {
+				this.mountFileSort(panel, table, () => {
+					menu.open = false;
+					summary.focus();
+				});
+				return;
+			}
 			let current = selected;
 			mountOrderingControls(panel, table, kind, kind === "sort" ? viewSorts(current) : viewGroups(current), async rules => {
 				const settings = kind === "sort" ? viewSortSettings(rules) : viewGroupSettings(rules);
@@ -675,6 +684,35 @@ export class CsvView extends EditableFileView {
 		this.registerDomEvent(this.contentEl.ownerDocument, "pointerdown", event => {
 			if (menu.open && !event.composedPath().includes(menu)) menu.open = false;
 		});
+	}
+
+	private mountFileSort(panel: HTMLElement, table: CsvTable, close: () => void): void {
+		const file = this.file;
+		const count = columnCount(table);
+		const columns = Array.from({ length: count }, (_, index) => {
+			const header = table.headers[index] ?? "";
+			const label = columnLabel(header, index);
+			return { value: String(index), label: header && viewColumn(table.headers, header) < 0 ? `${label} (${index + 1})` : label, index };
+		});
+		let rules: ViewOrderRule[] = [];
+		mountOrderingControls(panel, table, "sort", [], next => {
+			rules = next;
+			apply.disabled = !next.length;
+		}, () => this.fitToolbarPopup(panel), undefined, columns);
+		const apply = panel.createEl("button", { cls: "mod-cta", text: "Sort CSV file", attr: { type: "button" } });
+		apply.disabled = true;
+		apply.addEventListener("click", () => {
+			const grid = this.grid;
+			if (!grid || this.file !== file || this.activeViewName !== ORIGINAL_VIEW) return;
+			const current = grid.getTable();
+			if (columnCount(current) !== count || JSON.stringify(current.headers) !== JSON.stringify(table.headers)) {
+				new Notice("The CSV columns changed. Select the sort columns again.");
+			} else {
+				grid.sortFileRows(rules.map(({ column, direction }) => ({ col: Number(column), direction })));
+			}
+			close();
+		});
+		this.fitToolbarPopup(panel);
 	}
 
 	private buildViewPicker(toolbar: HTMLElement): void {

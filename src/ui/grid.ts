@@ -38,6 +38,7 @@ import {
 	sortRows,
 	reorderRows,
 	rowComparator,
+	type SortDirection,
 } from "../parser/table.ts";
 import {
 	clampFocus,
@@ -1998,16 +1999,16 @@ export class GridController implements CsvSource {
 			menu.showAtMouseEvent(event);
 			return;
 		}
-		if (canTransform) {
-			const header = this.table.headers[col];
-			const unavailable = !!this.host.onSortColumn && (header === undefined || viewColumn(this.table.headers, header) !== col);
-			menu.addItem(item => item.setTitle("Sort ascending").setIcon("arrow-down-a-z").setDisabled(unavailable).onClick(() => this.sortBy(col, "asc")));
-			menu.addItem(item => item.setTitle("Sort descending").setIcon("arrow-down-z-a").setDisabled(unavailable).onClick(() => this.sortBy(col, "desc")));
-			if (this.host.onSearchColumn) {
-				menu.addItem(item => item.setTitle("Search on this column").setIcon("search").onClick(() => this.host.onSearchColumn?.(col)));
-			}
-			menu.addSeparator();
+		const header = this.table.headers[col];
+		const unavailable = canTransform && !!this.host.onSortColumn && (header === undefined || viewColumn(this.table.headers, header) !== col);
+		menu.addItem(item => item.setTitle(canTransform ? "Sort ascending" : "Sort file ascending")
+			.setIcon("arrow-down-a-z").setDisabled(unavailable).onClick(() => this.sortBy(col, "asc")));
+		menu.addItem(item => item.setTitle(canTransform ? "Sort descending" : "Sort file descending")
+			.setIcon("arrow-down-z-a").setDisabled(unavailable).onClick(() => this.sortBy(col, "desc")));
+		if (canTransform && this.host.onSearchColumn) {
+			menu.addItem(item => item.setTitle("Search on this column").setIcon("search").onClick(() => this.host.onSearchColumn?.(col)));
 		}
+		menu.addSeparator();
 		menu.addItem((item) =>
 			item
 				.setTitle("Move column left")
@@ -2054,8 +2055,11 @@ export class GridController implements CsvSource {
 		menu.showAtMouseEvent(event);
 	}
 
-	private sortBy(col: number, direction: "asc" | "desc"): void {
-		if (this.host.allowViewTransforms?.() === false) return;
+	private sortBy(col: number, direction: SortDirection): void {
+		if (this.host.allowViewTransforms?.() === false) {
+			this.sortFileRows([{ col, direction }]);
+			return;
+		}
 		if (this.host.onSortColumn) {
 			this.host.onSortColumn(col, direction);
 			return;
@@ -2066,6 +2070,32 @@ export class GridController implements CsvSource {
 		}
 		this.mutate((t) => sortRows(t, col, direction), this.focus);
 		this.flashStatus(`Sorted ${direction === "asc" ? "A\u2192Z" : "Z\u2192A"}`);
+	}
+
+	sortFileRows(rules: readonly { col: number; direction: SortDirection }[]): void {
+		if (!rules.length || this.hasViewOrder() || this.table.fileRows) return;
+		this.commitPendingEdit();
+		const table = this.table;
+		const count = columnCount(table);
+		if (rules.some(({ col }) => !Number.isInteger(col) || col < 0 || col >= count)) return;
+
+		const compareRows = rules.map(({ col, direction }) => rowComparator(col, direction, table.rows));
+		const blanks = new Set(table.blankRows);
+		const indexes = table.rows.map((_, index) => index);
+		// Keep blank lines in place, including when the file has no final newline.
+		const sorted = indexes.filter(index => !blanks.has(index)).sort((a, b) => {
+			for (const compare of compareRows) {
+				const result = compare(table.rows[a]!, table.rows[b]!);
+				if (result) return result;
+			}
+			return 0;
+		});
+		let next = 0;
+		const order = indexes.map(index => blanks.has(index) ? index : sorted[next++]!);
+		if (order.every((index, position) => index === position)) return;
+		const focus = { ...this.focus, row: Math.max(0, order.indexOf(this.focus.row)) };
+		this.selection = null;
+		this.mutate(current => reorderRows(current, order), focus);
 	}
 
 	// ── Clipboard actions ──────────────────────────────────────────────────

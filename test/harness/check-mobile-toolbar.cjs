@@ -23,7 +23,10 @@ const { DOM_SHIM, PAGE_HELPERS, buildBundle, PLAYWRIGHT, CHROME, BUNDLE } = requ
 			let csv = "Name,Status,Start,A deliberately long heading that needs additional space in the properties menu\nB,Done,2026-05-02,X\nA,Open,2026-05-01,Y\n";
 			app.vault.read = async () => csv;
 			app.vault.modify = async (_, text) => { csv = text; };
-			const view = new window.__GRID__.CsvView({ app }, { settings: { delimiter: "," } });
+			const view = new window.__GRID__.CsvView({ app }, {
+				settings: { delimiter: "," },
+				requestSave: source => { csv = source.getViewData(); },
+			});
 			view.registerDomEvent = (target, type, listener) => target.addEventListener(type, listener);
 			view.file = { path: "demo.csv", name: "demo.csv" };
 			await view.onLoadFile(view.file);
@@ -176,11 +179,11 @@ const { DOM_SHIM, PAGE_HELPERS, buildBundle, PLAYWRIGHT, CHROME, BUNDLE } = requ
 			assert.equal(await countLabel.isVisible(), width >= 320);
 			if (width >= 320) assert.equal(await viewLabel.evaluate(el => el.scrollWidth <= el.clientWidth), true);
 		}
+		await countLabel.evaluate((el, value) => { el.textContent = value; }, savedCount);
+		await viewLabel.evaluate((el, value) => { el.textContent = value; }, pickerLabel);
 		await count.tap();
 		await pane.locator(".super-csv-editor-row-count-popup").getByText("2 rows", { exact: true }).waitFor();
 		await count.press("Escape");
-		await countLabel.evaluate((el, value) => { el.textContent = value; }, savedCount);
-		await viewLabel.evaluate((el, value) => { el.textContent = value; }, pickerLabel);
 		await page.setViewportSize({ width: 320, height: 560 });
 		await sort.tap();
 		await page.getByRole("button", { name: "Add sort" }).tap();
@@ -262,10 +265,18 @@ const { DOM_SHIM, PAGE_HELPERS, buildBundle, PLAYWRIGHT, CHROME, BUNDLE } = requ
 		await page.getByRole("button", { name: "Back to views" }).tap();
 		await page.getByRole("button", { name: "Original", exact: true }).tap();
 		assert.match(await viewPicker.textContent(), /Original/);
-		assert.equal(await sort.isVisible(), false);
+		assert.equal(await sort.isVisible(), true);
 		assert.equal(await properties.isVisible(), false);
 		assert.equal(await page.locator('thead th[data-col="1"]').count(), 1);
 		assert.equal(await count.textContent(), "2 rows");
+		await sort.tap();
+		await page.getByRole("button", { name: "Add sort" }).tap();
+		await page.getByRole("button", { name: "Name", exact: true }).tap();
+		const sortFile = page.getByRole("button", { name: "Sort CSV file" });
+		const fileSortBounds = await sortFile.boundingBox();
+		assert.ok(fileSortBounds.height >= 44 && fileSortBounds.x >= 0 && fileSortBounds.x + fileSortBounds.width <= 320);
+		await sortFile.tap();
+		assert.deepEqual(await pane.locator('tr[data-row] td[data-col="0"]').allTextContents(), ["A", "B"]);
 		await viewPicker.tap();
 		await page.getByRole("button", { name: "Add view", exact: true }).tap();
 		await page.getByRole("button", { name: "Back to views" }).tap();

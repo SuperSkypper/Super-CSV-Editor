@@ -482,10 +482,50 @@ withGrid(async () => {
 	menuButton(await openPicker(contextView), "Other").click();
 	const otherStillOriginal = filteredRows(contextView).join() === "C,D,A,B" && visibleColumns(contextView).length === 3;
 	menuButton(await openPicker(contextView), "Original").click();
-	const originalMenuIsRaw = headerItems(contextView, 0).every(item => item.title !== "Hide column" && !item.title.startsWith("Sort"));
+	const originalHeaderMenu = headerItems(contextView, 0).map(item => item.title);
+	const originalMenuIsRaw = !originalHeaderMenu.includes("Hide column") && originalHeaderMenu.includes("Sort file ascending") && originalHeaderMenu.includes("Sort file descending");
 	const headerDataIntact = JSON.stringify(parseCsv(stored, ",").rows) === JSON.stringify(parseCsv(csv, ",").rows);
 	await contextView.onClose();
 	const headerMenus = { newSortOnTop, existingSortPromoted, sortedByHeader, toolbarSortColumns, contextHidden, propertyUnchecked, otherStillOriginal, originalMenuIsRaw, headerDataIntact };
+
+	const rawSortCsv = "Task,Value,Value\r\nC,A,9\r\n\r\nD,B\r\nA,A,2\r\nB,A,8,extra";
+	const rowsInFile = text => text.split("\r\n").slice(0, 6);
+	const rawSortViews = [{ name: "Other", default: true, sort: { column: "Task", direction: "desc" } }];
+	stored = stringifyCsv({ ...parseCsv(rawSortCsv, ","), savedViews: rawSortViews }, ",");
+	const beforeRawSort = stored;
+	const rawSortView = await open();
+	menuButton(await openPicker(rawSortView), "Original").click();
+	const fileSortMenu = rawSortView.contentEl.querySelector('summary[aria-label="Sort"]').parentElement;
+	const fileSortOpened = new Promise(resolve => fileSortMenu.addEventListener("toggle", resolve, { once: true }));
+	fileSortMenu.querySelector("summary").click();
+	await fileSortOpened;
+	const openFileSort = menuButton(fileSortMenu, "Sort CSV file");
+	const applyInitiallyDisabled = openFileSort.disabled;
+	for (const name of ["Value (2)", "Value (3)"]) {
+		menuButton(fileSortMenu, "Add sort").click();
+		menuButton(fileSortMenu, name).click();
+		await settle();
+	}
+	button(fileSortMenu, "Sort direction 2").click();
+	menuButton(fileSortMenu, "9 → 0").click();
+	await settle();
+	const draftUnchanged = stored === beforeRawSort;
+	openFileSort.click();
+	const toolbarReordered = rowsInFile(stored);
+	const preservedView = views();
+	const noFinalNewline = !stored.endsWith("\n");
+	rawSortView.undo();
+	const undoRestored = stored === beforeRawSort;
+	rawSortView.redo();
+	const redoReordered = rowsInFile(stored);
+	headerAction(rawSortView, 2, "Sort file ascending");
+	const headerReordered = rowsInFile(stored);
+	await rawSortView.onClose();
+	const reopenedRawSort = await open();
+	menuButton(await openPicker(reopenedRawSort), "Original").click();
+	const reopenedOrder = filteredRows(reopenedRawSort);
+	await reopenedRawSort.onClose();
+	const originalSort = { applyInitiallyDisabled, draftUnchanged, toolbarReordered, preservedView, noFinalNewline, undoRestored, redoReordered, headerReordered, reopenedOrder };
 
 	stored = stringifyCsv({ ...parseCsv(csv, ","), savedViews: [{ name: "View", default: true, allViewFilters: sharedGroup }, { name: "Games" }, { name: "Media" }] }, ",");
 	const viewOrderTab = await open();
@@ -517,7 +557,7 @@ withGrid(async () => {
 
 	const resultsMenu = { beforeLimit, showAllInitiallyDisabled, invalidLimitIgnored, limitedCount, copiedResults, bodyPreserved, savedLimit, otherViewLimit, reopenedCount, clearedCount, limitCleared };
 	const management = { freshTitle, firstIsDefault, renamed, withoutNumbers, added, separateNumbers, duplicate, defaults, reopenedTitle, hiddenOnReopen, afterDelete, rawUnchanged, oldTitle, copiedSettings, legacySort };
-	return { initial, filtered, group, searched, clean, pasted, restored, appended, persisted, prepended, all, management, fileTab, resultsMenu, pickerLayout, original, visibility, widthLimits, savedFilters, addActions, singleColumn, layoutLeaves, headerMenus, viewOrder };
+	return { initial, filtered, group, searched, clean, pasted, restored, appended, persisted, prepended, all, management, fileTab, resultsMenu, pickerLayout, original, visibility, widthLimits, savedFilters, addActions, singleColumn, layoutLeaves, headerMenus, originalSort, viewOrder };
 }, { loadStyles: true }).then(result => {
 	assert.deepEqual(result, {
 		initial: ["C", "D", "A", "B"],
@@ -542,6 +582,17 @@ withGrid(async () => {
 			otherStillOriginal: true,
 			originalMenuIsRaw: true,
 			headerDataIntact: true,
+		},
+		originalSort: {
+			applyInitiallyDisabled: true,
+			draftUnchanged: true,
+			toolbarReordered: ["Task,Value,Value", "C,A,9", "", "B,A,8,extra", "A,A,2", "D,B"],
+			preservedView: [{ name: "Other", default: true, sort: { column: "Task", direction: "desc" } }],
+			noFinalNewline: true,
+			undoRestored: true,
+			redoReordered: ["Task,Value,Value", "C,A,9", "", "B,A,8,extra", "A,A,2", "D,B"],
+			headerReordered: ["Task,Value,Value", "A,A,2", "", "B,A,8,extra", "C,A,9", "D,B"],
+			reopenedOrder: ["A", "", "B", "C", "D"],
 		},
 		layoutLeaves: {
 			states: [{ file: "tasks.csv", csvView: "Pending" }, { file: "tasks.csv", csvView: null }],

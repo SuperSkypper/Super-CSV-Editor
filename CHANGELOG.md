@@ -1,3 +1,10 @@
+# Changelog - v0.0.13
+
+## Original view
+
+- Sort the CSV file by one or more columns from the Original view, or sort by a single column from its header menu.
+- The new row order is saved to the CSV and can be reverted with Undo.
+
 # Changelog - v0.0.12
 
 ## Compatibility fixes
