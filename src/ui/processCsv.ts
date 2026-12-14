@@ -6,6 +6,32 @@ type DesktopAdapter = DataAdapter & {
 	reconcileInternalFile(path: string): Promise<void>;
 };
 
+type DesktopBytes = Uint8Array & {
+	toString(encoding: "utf8"): string;
+	equals(other: Uint8Array): boolean;
+};
+
+type DesktopFileSystem = {
+	promises: {
+		realpath(path: string): Promise<string>;
+		readFile(path: string): Promise<DesktopBytes>;
+		open(path: string, flags: "wx"): Promise<{
+			writeFile(bytes: Uint8Array): Promise<void>;
+			sync(): Promise<void>;
+			close(): Promise<void>;
+		}>;
+		rm(path: string, options: { force: boolean }): Promise<void>;
+	};
+	realpathSync(path: string): string;
+	readFileSync(path: string): DesktopBytes;
+	renameSync(source: string, destination: string): void;
+};
+
+type DesktopPath = {
+	dirname(path: string): string;
+	join(directory: string, name: string): string;
+};
+
 export type CsvWriteVault = Pick<Vault, "process"> & Partial<Pick<Vault, "adapter">>;
 
 function supportsAtomicReplace(adapter: DataAdapter | undefined): adapter is DesktopAdapter {
@@ -21,14 +47,14 @@ export async function processCsv(
 	update: (current: string) => string,
 ): Promise<string> {
 	const { adapter } = vault;
-	const desktopWindow = typeof window === "undefined" ? undefined : window as Window & { require?: ReturnType<typeof import("module").createRequire> };
+	const desktopWindow = typeof window === "undefined" ? undefined : window as Window & { require?: (module: string) => unknown };
 	const load = desktopWindow?.require;
 	if (!load || !supportsAtomicReplace(adapter)) return vault.process(file, update);
 
-	const fs = load("original-fs") as typeof import("fs");
-	const path = load("path") as typeof import("path");
-	const { Buffer } = load("buffer") as typeof import("buffer");
-	const { randomUUID } = load("crypto") as typeof import("crypto");
+	const fs = load("original-fs") as DesktopFileSystem;
+	const path = load("path") as DesktopPath;
+	const { Buffer } = load("buffer") as { Buffer: { from(value: string, encoding: "utf8"): DesktopBytes } };
+	const { randomUUID } = load("crypto") as { randomUUID: () => string };
 
 	// Share the desktop adapter's write queue and refresh its file state after the replacement.
 	return adapter.queue(async () => {

@@ -1,9 +1,8 @@
-import { moment } from "obsidian";
 import { isButtonComparison, type ButtonCondition, type ButtonRules, type ButtonStep } from "../parser/buttonRules.ts";
 import { viewColumn, type ButtonOptions, type ViewColumnType } from "../parser/savedViews.ts";
 import { formatButtonFormula, readButtonFormula } from "../parser/buttonFormula.ts";
 import type { CsvFormulaFunctions, FormulaDefinition } from "./csvFormula.ts";
-import { compileObsidianFormula } from "./obsidianFormula.ts";
+import { compileObsidianFormula, formulaMoment } from "./obsidianFormula.ts";
 import { compileRowFilter } from "./filter.ts";
 import { finishLogColumns } from "./logDuration.ts";
 import { logDateTime, timestampInReferenceZone } from "./logEndTimestamp.ts";
@@ -14,7 +13,7 @@ type RowValue = (row: string[], now: number) => string;
 const wholeSecond = (now: number) => Math.floor(now / 1000) * 1000;
 
 export function formatButtonTimestamp(now: number, format?: string): string {
-	return format ? moment(now).format(format) : timestampInReferenceZone(now);
+	return format ? formulaMoment(now).format(format) : timestampInReferenceZone(now);
 }
 
 export function finishLogRules(headers: string[]): ButtonRules | undefined {
@@ -119,7 +118,7 @@ export function buttonFormulaText(rules: ButtonRules): string {
 
 function parseButtonDate(value: string, format?: string): number | undefined {
 	if (format) {
-		const parsed = moment(value.trim(), format, true);
+		const parsed = formulaMoment(value.trim(), format, true);
 		if (parsed.isValid()) return parsed.valueOf();
 	}
 	return logDateTime(value);

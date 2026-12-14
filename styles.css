@@ -34,6 +34,7 @@
  */
 .super-csv-editor-grid {
 	width: 100%;
+	min-width: var(--super-csv-grid-min-width, 0px);
 	border-collapse: separate;
 	border-spacing: 0;
 	table-layout: fixed;

@@ -2661,8 +2661,11 @@ private clearSelection(): void {
 			host.remove();
 		}
 
-		if (this.showAddButtons) group.createEl("col").setCssProps({ width: `${GHOST_COLUMN_WIDTH}px` });
-		if (stretch !== undefined) table.setCssProps({ "min-width": `${minimumWidth}px` });
+		if (this.showAddButtons) {
+			group.createEl("col").setCssProps({ width: `${GHOST_COLUMN_WIDTH}px` });
+			minimumWidth += GHOST_COLUMN_WIDTH;
+		}
+		if (stretch !== undefined) table.setCssProps({ "--super-csv-grid-min-width": `${minimumWidth}px` });
 		else if (this.fillSlack) {
 			group.createEl("col");
 		}
@@ -2833,7 +2836,7 @@ private clearSelection(): void {
 			const table = el.closest("table");
 			if (table && this.stretchedColumn() !== undefined) {
 				const total = Array.from(table.querySelectorAll<HTMLTableColElement>("colgroup col")).reduce((sum, column) => sum + (Number.parseFloat(column.dataset.minWidth ?? column.style.width) || 0), 0);
-				table.setCssProps({ "min-width": `${total}px` });
+				table.setCssProps({ "--super-csv-grid-min-width": `${total}px` });
 			}
 		}
 		// A live drag changes the width of a column BEFORE the ghost, and the

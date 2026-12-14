@@ -1,3 +1,10 @@
+# Changelog - v0.0.12
+
+## Compatibility fixes
+
+- Set the grid's minimum width through a CSS custom property during layout and column resizing.
+- Type the date operations used by formulas and row buttons, and the desktop operations used for atomic CSV saves.
+
 # Changelog - v0.0.11
 
 ## Compatibility fixes
