@@ -61,6 +61,7 @@ const check = (name, ok, detail) => {
 			HTMLElement.prototype.setText = function (t) { this.textContent = t; return this; };
 			HTMLElement.prototype.appendText = function (t) { this.appendChild(document.createTextNode(String(t))); return this; };
 			HTMLElement.prototype.setAttr = function (k, v) { this.setAttribute(k, v); return this; };
+			HTMLElement.prototype.setCssProps = function (props) { for (const [key, value] of Object.entries(props)) this.style.setProperty(key, value); };
 			HTMLElement.prototype.detach = function () { this.remove(); };
 			window.__APP__ = {
 				vault: { async read() { return ""; }, async modify() {}, cachedRead: async () => "", on() { return {}; } },

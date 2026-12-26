@@ -1,4 +1,5 @@
 import { processCsv } from "./ui/processCsv.ts";
+import { registerReadingCards } from "./ui/readingCards.ts";
 import { invalidateEmbedFile } from "./ui/embedDocument.ts";
 import {
 	Notice,
@@ -110,6 +111,14 @@ export default class SuperCsvEditorPlugin extends Plugin {
 		await this.saveData(this.settings);
 
 		this.registerView(CSV_VIEW_TYPE, (leaf) => new CsvView(leaf, this));
+		registerReadingCards(this);
+		// Start saving while the host still owns the view, before an unawaited unload.
+		this.registerDomEvent(document, "visibilitychange", () => {
+			if (document.visibilityState === "hidden" && !this.unloading) void this.flushPendingSaves();
+		});
+		this.registerDomEvent(window, "pagehide", () => {
+			if (!this.unloading) void this.flushPendingSaves();
+		});
 		this.addSettingTab(new SuperCsvSettingTab(this));
 
 		// CSV files open in the grid rather than the raw text editor.

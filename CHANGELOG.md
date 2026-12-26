@@ -1,3 +1,7 @@
+# Changelog - v0.0.14
+
+- Save pending CSV edits when closing a view. Improve reading cards and report invalid RSS settings.
+
 # Changelog - v0.0.13
 
 ## Original view

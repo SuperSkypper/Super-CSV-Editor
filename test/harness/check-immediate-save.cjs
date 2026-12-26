@@ -61,8 +61,32 @@ withGrid(async () => {
 	await saves.save(grid);
 	const conflict = { stored, cell: grid.getTable().rows[0][0], dirty: grid.isDirty(), notified: errors.some(message => message.includes("CSV data changed")) };
 	grid.dispose();
-	return { whileTyping, afterCommit, undo, conflict };
+	// Embedded grids are disposed synchronously while the vault may still be writing.
+	let resume;
+	const delayed = new Promise(resolve => { resume = resolve; });
+	const pending = new CsvSaveQueue({
+		async process(_, update) {
+			await delayed;
+			stored = update(stored);
+			return stored;
+		},
+	}, message => errors.push(message));
+	const host = document.body.createDiv();
+	const closing = new GridController(host, window.__APP__, {
+		onChange: () => { void pending.save(closing); }, getSourcePath: () => file.path,
+	});
+	closing.file = file;
+	closing.mount();
+	closing.loadText(stored, ",");
+	edit(host, "First");
+	edit(host, "Last");
+	const flushed = pending.save(closing);
+	closing.dispose();
+	resume();
+	await flushed;
+	return { whileTyping, afterCommit, undo, conflict, closed: stored };
 }).then(result => {
+	assert.equal(result.closed, "TITLE\nLast\n");
 	assert.equal(result.whileTyping, 0);
 	assert.deepEqual(result.afterCommit, ["TITLE\nChanged\n"]);
 	assert.deepEqual(result.undo, {

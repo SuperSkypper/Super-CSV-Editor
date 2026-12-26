@@ -304,6 +304,7 @@ export class CsvView extends EditableFileView {
 	override async onClose(): Promise<void> {
 		this.setSearchScopeActive(false);
 		this.commitPendingEdit();
+		if (this.isDirty()) await this.plugin.saveView(this);
 		await super.onClose();
 		this.grid?.dispose();
 		this.grid = null;

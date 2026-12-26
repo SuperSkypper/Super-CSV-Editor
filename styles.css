@@ -2134,3 +2134,175 @@ body .workspace-leaf-content[data-type="super-csv-editor-view"] > .cg-note-toolb
 	background: var(--interactive-accent);
 	color: var(--text-on-accent);
 }
+
+.super-csv-reading-cards {
+	overflow: auto;
+	padding: var(--size-4-3);
+}
+
+.super-csv-reading-grid {
+	display: grid;
+	grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--super-csv-card-size)), 1fr));
+	gap: var(--size-4-3);
+}
+
+.super-csv-reading-cards .super-csv-reading-group-title {
+	margin: var(--size-4-3) 0 var(--size-4-2);
+	color: var(--text-muted);
+	font-size: var(--font-ui-small);
+	font-weight: var(--font-medium);
+	line-height: var(--line-height-tight);
+	overflow-wrap: anywhere;
+}
+
+.super-csv-reading-card {
+	position: relative;
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	overflow: hidden;
+	border: var(--border-width) solid var(--background-modifier-border);
+	border-radius: var(--radius-m);
+	background: var(--background-secondary);
+}
+
+.super-csv-reading-card-body {
+	display: block;
+	min-width: 0;
+	color: var(--text-normal);
+	text-decoration: none;
+}
+
+.super-csv-reading-card-body::after {
+	position: absolute;
+	inset: 0;
+	z-index: 1;
+	content: "";
+}
+
+.super-csv-reading-card:hover {
+	background: var(--background-modifier-hover);
+}
+
+.super-csv-reading-card .super-csv-reading-card-body,
+.super-csv-reading-card .super-csv-reading-card-body:hover {
+	color: var(--text-normal);
+	text-decoration: none;
+}
+
+.super-csv-reading-card-cover {
+	position: relative;
+}
+
+.super-csv-reading-card-date {
+	position: absolute;
+	inset-block-start: var(--size-4-2);
+	inset-inline-start: var(--size-4-2);
+	padding: var(--size-2-1) var(--size-4-2);
+	border-radius: var(--radius-s);
+	background: var(--background-primary);
+	color: var(--text-normal);
+	font-size: var(--font-ui-small);
+}
+
+.super-csv-reading-card-body img {
+	display: block;
+	width: 100%;
+	height: var(--super-csv-card-image-height, auto);
+	aspect-ratio: 1 / var(--super-csv-card-image-ratio);
+	object-fit: cover;
+}
+
+.super-csv-reading-cards.contain-images .super-csv-reading-card-body img {
+	object-fit: contain;
+}
+
+.super-csv-reading-card-title {
+	padding: var(--size-4-3);
+	font-weight: var(--font-semibold);
+	line-height: var(--line-height-tight);
+}
+
+.super-csv-reading-card-title-text {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.super-csv-reading-cards.wrap-titles .super-csv-reading-card-title-text {
+	display: -webkit-box;
+	-webkit-box-orient: vertical;
+	-webkit-line-clamp: var(--super-csv-card-title-lines, 3);
+	min-height: calc(var(--super-csv-card-title-lines, 3) * 1lh);
+	white-space: normal;
+	overflow-wrap: anywhere;
+}
+
+.super-csv-reading-card-properties {
+	margin: 0;
+	padding: 0 var(--size-4-3) var(--size-4-3);
+	font-size: var(--font-ui-small);
+	overflow-wrap: anywhere;
+}
+
+.super-csv-reading-card-properties dt {
+	color: var(--text-muted);
+}
+
+.super-csv-reading-card-properties dd {
+	margin: 0 0 var(--size-4-1);
+}
+
+.super-csv-reading-property-link {
+	display: block;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.super-csv-reading-card > button {
+	position: relative;
+	z-index: 2;
+	margin: auto var(--size-4-3) var(--size-4-3);
+	height: auto;
+	min-height: var(--super-csv-read-button-height);
+	padding: var(--size-2-1) var(--size-4-2);
+	font-size: var(--font-ui-small);
+	line-height: var(--line-height-tight);
+}
+
+.super-csv-reading-cards.read-button-top .super-csv-reading-card > button {
+	margin: var(--size-4-3);
+}
+
+.notice:has(.super-csv-reading-undo) {
+	padding: var(--size-4-2) var(--size-4-3);
+}
+
+.super-csv-reading-undo {
+	display: inline-flex;
+	align-items: baseline;
+	gap: var(--size-4-2);
+	font-size: var(--font-ui-small);
+	line-height: var(--line-height-tight);
+}
+
+.super-csv-reading-undo button {
+	appearance: none;
+	height: auto;
+	padding: 0;
+	border: 0;
+	background: transparent;
+	box-shadow: none;
+	color: inherit;
+	font: inherit;
+	text-decoration: underline;
+	cursor: pointer;
+}
+
+.super-csv-reading-warning {
+	grid-column: 1 / -1;
+	color: var(--text-warning);
+	font-size: var(--font-ui-small);
+	padding: var(--size-4-2);
+}
