@@ -1,3 +1,9 @@
+# Changelog - v0.0.15
+
+- Combine CSV sources in a saved view, toggle their visibility, and save edits back to the source files.
+- Require Obsidian 1.10.0 for the Reading cards layout in Bases.
+- Build reading notices with Obsidian's DOM helpers and simplify selectors for notices and source controls.
+
 # Changelog - v0.0.14
 
 - Save pending CSV edits when closing a view. Improve reading cards and report invalid RSS settings.

@@ -2,7 +2,7 @@
 
 [![Release](https://img.shields.io/github/v/release/SuperSkypper/Super-CSV-Editor)](https://github.com/SuperSkypper/Super-CSV-Editor/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Min App Version](https://img.shields.io/badge/obsidian-1.6.6%2B-7c3aed)](https://obsidian.md)
+[![Min App Version](https://img.shields.io/badge/obsidian-1.10.0%2B-7c3aed)](https://obsidian.md)
 
 An Obsidian plugin that opens `.csv` files as an editable spreadsheet grid instead of raw text.
 
@@ -77,7 +77,9 @@ Install **Super CSV Editor** from **Settings → Community plugins** inside Obsi
 3. Copy the three files into that folder.
 4. Reload Obsidian and enable **Super CSV Editor** under **Settings → Community plugins**.
 
-Requires Obsidian **1.6.6** or later. Works on desktop and mobile.
+Requires Obsidian **1.10.0** or later. Works on desktop and mobile.
+
+The plugin lists local vault files to suggest links, select CSV sources, and update linked references. It accesses the clipboard when you use copy, cut, or paste.
 
 ## ⌨️ Commands
 

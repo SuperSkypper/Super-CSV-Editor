@@ -2,6 +2,7 @@ import type { CsvSource } from "./saveQueue.ts";
 import type { EmbedDocument } from "./embedDocument.ts";
 import { rewriteCsvLinks } from "./renameLinks.ts";
 import { VirtualRows } from "./virtualRows.ts";
+import { combineCsvTables, type CombinedCellOrigin, type CombinedRowOrigin } from "../parser/combinedCsv.ts";
 import {
 	Modal,
 	Notice,
@@ -164,6 +165,10 @@ const GUTTER_WIDTH_PX = 46;
 export interface GridHost {
 	/** Called after every mutation that changed the data, to schedule a save. */
 	onChange(): void;
+	combinedCellWriter?(origin: CombinedCellOrigin): ((value: string) => Promise<void>) | undefined;
+	writeCombinedRows?: (updates: { source: number; update: (table: CsvTable) => CsvTable }[]) => Promise<void>;
+	replayCombinedEdit?: (direction: "undo" | "redo") => Promise<void>;
+	onCombinedEditEnd?(saved: boolean): Promise<void> | void;
 	/** The note a wikilink click resolves against, as a vault path. */
 	getSourcePath(): string | undefined;
 	/** Opens the search bar scoped to a single column, when the host has one. */
@@ -241,6 +246,14 @@ class RenameColumnModal extends Modal {
  */
 export class GridController implements CsvSource {
 	private table: CsvTable = { headers: [], rows: [], raggedRows: [] };
+	private baseTable?: CsvTable;
+	private extraTables: CsvTable[] = [];
+	private hiddenSources: ReadonlySet<number> = new Set();
+	private combinedCellOrigin?: ReturnType<typeof combineCsvTables>["cellOrigin"];
+	private combinedRowOrigin?: ReturnType<typeof combineCsvTables>["rowOrigin"];
+	private combinedColumnOrigin?: ReturnType<typeof combineCsvTables>["columnOrigin"];
+	private combinedCellWriter?: (value: string) => Promise<void>;
+	private combinedWrite?: Promise<void>;
 	private delimiter = ",";
 	private focus: Focus = { row: 0, col: 0 };
 	/**
@@ -454,6 +467,11 @@ export class GridController implements CsvSource {
 
 	/** Parses raw file text into the grid and resets history and selection. */
 	loadText(text: string, delimiterSetting: string, options: GridOptions = {}): void {
+		this.baseTable = undefined;
+		this.extraTables = [];
+		this.combinedCellOrigin = undefined;
+		this.combinedRowOrigin = undefined;
+		this.combinedColumnOrigin = undefined;
 		const { showStatus = true, showAddButtons = false, document, view } = options;
 		this.savedDiskText = text;
 		this.saving = false;
@@ -544,6 +562,7 @@ export class GridController implements CsvSource {
 	 * without rebuilding the entire table DOM.
 	 */
 	renameLinks(rewrite: (value: string) => string): void {
+		if (this.baseTable) return;
 		// Published rows may be shared with other embeds. Copy only rows whose links change.
 		const updateCells = (cells: string[]): string[] => {
 			let updated = cells;
@@ -632,6 +651,22 @@ export class GridController implements CsvSource {
 		this.renderOrDefer();
 	}
 
+	setAdditionalTables(extras: CsvTable[], hiddenSources: ReadonlySet<number> = new Set()): void {
+		const combined = extras.length > 0 || hiddenSources.has(0);
+		if (!this.baseTable && !combined) return;
+		const base = this.baseTable ?? this.table;
+		this.baseTable = combined ? base : undefined;
+		this.extraTables = extras;
+		this.hiddenSources = hiddenSources;
+		const projection = combined ? combineCsvTables([base, ...extras], hiddenSources) : undefined;
+		this.combinedCellOrigin = projection?.cellOrigin;
+		this.combinedRowOrigin = projection?.rowOrigin;
+		this.combinedColumnOrigin = projection?.columnOrigin;
+		this.table = projection?.table ?? base;
+		this.selection = null;
+		this.render(this.showStatus);
+	}
+
 	private isFiltered(): boolean {
 		return this.rowFilters.length > 0 || this.filterQuery.trim() !== "";
 	}
@@ -682,6 +717,16 @@ export class GridController implements CsvSource {
 		// The grid holds edits the file does not have yet. Overwriting them
 		// with the on-disk text would lose work, so a dirty grid is left alone.
 		if (this.saving || this.isDirty()) return false;
+		if (this.baseTable) {
+			this.delimiter = document?.delimiter ?? this.delimiter;
+			this.baseTable = document?.table ?? parseCsv(text, this.delimiter);
+			this.savedDiskText = text;
+			this.original = document?.baseline ?? stringifyCsv(this.baseTable, this.delimiter);
+			this.undoStack = [];
+			this.redoStack = [];
+			this.setAdditionalTables(this.extraTables, this.hiddenSources);
+			return true;
+		}
 		this.savedDiskText = text;
 		// Nothing to do when the on-disk bytes already match our baseline. This
 		// is the common case for the plugin's OWN writes: `vault.modify` fires
@@ -710,6 +755,11 @@ export class GridController implements CsvSource {
 
 	/** Empties the grid without writing anything back. */
 	reset(): void {
+		this.baseTable = undefined;
+		this.extraTables = [];
+		this.combinedCellOrigin = undefined;
+		this.combinedRowOrigin = undefined;
+		this.combinedColumnOrigin = undefined;
 		this.savedView = undefined;
 		this.rowFilters = [];
 		this.table = { headers: [], rows: [], raggedRows: [] };
@@ -728,6 +778,7 @@ export class GridController implements CsvSource {
 	// ── Serialisation ─────────────────────────────────────────────────────
 
 	getViewData(): string {
+		if (this.baseTable) return this.savedDiskText;
 		const fileRows = this.table.fileRows;
 		if (!fileRows) return stringifyCsv(this.table, this.delimiter);
 		const order = this.table.rows.map((_, i) => i).sort((a, b) => (fileRows[a] ?? a) - (fileRows[b] ?? b));
@@ -952,8 +1003,18 @@ export class GridController implements CsvSource {
 	// ── Editing ────────────────────────────────────────────────────────────
 
 	private startEdit(row: number, col: number): void {
+		if (this.combinedWrite) return;
 		if (this.editor) this.commitEdit();
-		if (this.hiddenRows.has(row) || this.hiddenColumns.has(col)) return;
+		if (this.combinedWrite || this.hiddenRows.has(row) || this.hiddenColumns.has(col)) return;
+		let writer: ((value: string) => Promise<void>) | undefined;
+		if (this.baseTable) {
+			const origin = this.combinedCellOrigin?.(this.table.fileRows?.[row] ?? row, col);
+			writer = origin && this.host.combinedCellWriter?.(origin);
+			if (!writer) {
+				this.flashStatus("This column does not exist in the source CSV");
+				return;
+			}
+		}
 		this.virtualRows?.reveal(row);
 		const cell = this.containerEl.querySelector<HTMLElement>(
 			`.super-csv-editor-cell[data-row="${row}"][data-col="${col}"]`,
@@ -969,6 +1030,7 @@ export class GridController implements CsvSource {
 		cell.classList.add("is-editing");
 		this.editor = editor;
 		this.editorOrigin = { row, col };
+		this.combinedCellWriter = writer;
 		// A fresh popover per edit: it holds the textarea it is positioned
 		// against, and the previous one must not survive the cell switch.
 		this.suggest?.close();
@@ -1053,10 +1115,56 @@ export class GridController implements CsvSource {
 		this.commitEdit(undefined, false);
 	}
 
+	waitForCombinedWrite(): Promise<void> | undefined {
+		return this.combinedWrite;
+	}
+
+	hasOpenEditor(): boolean {
+		return this.editor !== null;
+	}
+
 	private commitEdit(focusAfter?: Focus, reclaimFocus = true): void {
 		const editor = this.editor;
 		const origin = this.editorOrigin;
 		if (!editor || !origin) return;
+		if (this.combinedCellWriter) {
+			if (this.combinedWrite) return;
+			const value = editor.value;
+			const changed = value !== (this.table.rows[origin.row]?.[origin.col] ?? "");
+			const finish = () => {
+				if (this.editor !== editor) return undefined;
+				this.combinedCellWriter = undefined;
+				this.editor = null;
+				this.editorOrigin = null;
+				this.suggest?.close();
+				this.suggest = null;
+				editor.parentElement?.classList.remove("is-editing");
+				editor.remove();
+				if (changed) {
+					this.table = setCell(this.table, origin.row, origin.col, value);
+					const cell = this.cellByKey.get(`${origin.row}:${origin.col}`);
+					if (cell) {
+						cell.classList.toggle("is-empty", value === "");
+						this.renderCell(cell, value);
+					}
+				}
+				if (reclaimFocus && editor.ownerDocument.activeElement === editor.ownerDocument.body) this.containerEl.focus();
+				if (focusAfter) this.setFocus(focusAfter);
+				if (this.refreshPending) {
+					this.refreshPending = false;
+					this.refresh();
+				}
+				return this.host.onCombinedEditEnd?.(changed);
+			};
+			if (!changed) { void finish(); return; }
+			editor.readOnly = true;
+			this.suggest?.close();
+			this.combinedWrite = this.combinedCellWriter(value).then(finish).catch((error: unknown) => {
+				editor.readOnly = false;
+				new Notice(error instanceof Error ? error.message : "Could not save the cell.");
+			}).finally(() => { this.combinedWrite = undefined; });
+			return;
+		}
 		this.editor = null;
 		this.editorOrigin = null;
 		this.suggest?.close();
@@ -1151,13 +1259,16 @@ export class GridController implements CsvSource {
 
 	private cancelEdit(): void {
 		const editor = this.editor;
-		if (!editor) return;
+		if (!editor || this.combinedWrite) return;
+		const combined = !!this.combinedCellWriter;
+		this.combinedCellWriter = undefined;
 		this.editor = null;
 		this.editorOrigin = null;
 		this.suggest?.close();
 		this.suggest = null;
 		editor.parentElement?.classList.remove("is-editing");
 		editor.remove();
+		if (combined) void this.host.onCombinedEditEnd?.(false);
 		// Same reason as commitEdit: Escape must not cost the grid its focus.
 		this.containerEl.focus();
 		if (this.refreshPending) {
@@ -1179,6 +1290,11 @@ export class GridController implements CsvSource {
 	}
 
 	undo(): void {
+		if (this.baseTable) {
+			const replay = this.host.replayCombinedEdit;
+			if (replay) this.runSourceWrite(() => replay("undo"));
+			return;
+		}
 		const previous = this.undoStack.pop();
 		if (!previous) {
 			this.flashStatus("Nothing to undo");
@@ -1192,6 +1308,11 @@ export class GridController implements CsvSource {
 	}
 
 	redo(): void {
+		if (this.baseTable) {
+			const replay = this.host.replayCombinedEdit;
+			if (replay) this.runSourceWrite(() => replay("redo"));
+			return;
+		}
 		const next = this.redoStack.pop();
 		if (!next) {
 			this.flashStatus("Nothing to redo");
@@ -1205,6 +1326,7 @@ export class GridController implements CsvSource {
 	}
 
 	private mutate(fn: (t: CsvTable) => CsvTable, focus?: Focus): void {
+		if (this.baseTable) return;
 		this.recordUndo();
 		this.table = fn(this.table);
 		this.dirty = true;
@@ -1792,6 +1914,10 @@ export class GridController implements CsvSource {
 			const next = checkbox.checked ? "true" : "false";
 			if (!Number.isFinite(row) || !Number.isFinite(col)) return;
 			if ((this.table.rows[row]?.[col] ?? "") === next) return;
+			if (this.baseTable) {
+				this.writeProjectedCells(setCell(this.table, row, col, next));
+				return;
+			}
 			this.recordUndo();
 			this.table = setCell(this.table, row, col, next);
 			this.dirty = true;
@@ -2078,7 +2204,30 @@ export class GridController implements CsvSource {
 		const table = this.table;
 		const count = columnCount(table);
 		if (rules.some(({ col }) => !Number.isInteger(col) || col < 0 || col >= count)) return;
+		if (this.baseTable) {
+			const updates = [this.baseTable, ...this.extraTables].flatMap((_, source) => {
+				if (this.hiddenSources.has(source)) return [];
+				const mapped = rules.flatMap(rule => {
+					const col = this.combinedColumnOrigin?.(source, rule.col);
+					return col === undefined ? [] : [{ ...rule, col }];
+				});
+				return mapped.length ? [{ source, update: (current: CsvTable) => {
+					const order = this.fileRowOrder(current, mapped);
+					return order ? reorderRows(current, order) : current;
+				} }] : [];
+			});
+			this.writeSourceRows(updates);
+			return;
+		}
 
+		const order = this.fileRowOrder(table, rules);
+		if (!order) return;
+		const focus = { ...this.focus, row: Math.max(0, order.indexOf(this.focus.row)) };
+		this.selection = null;
+		this.mutate(current => reorderRows(current, order), focus);
+	}
+
+	private fileRowOrder(table: CsvTable, rules: readonly { col: number; direction: SortDirection }[]): number[] | undefined {
 		const compareRows = rules.map(({ col, direction }) => rowComparator(col, direction, table.rows));
 		const blanks = new Set(table.blankRows);
 		const indexes = table.rows.map((_, index) => index);
@@ -2092,10 +2241,7 @@ export class GridController implements CsvSource {
 		});
 		let next = 0;
 		const order = indexes.map(index => blanks.has(index) ? index : sorted[next++]!);
-		if (order.every((index, position) => index === position)) return;
-		const focus = { ...this.focus, row: Math.max(0, order.indexOf(this.focus.row)) };
-		this.selection = null;
-		this.mutate(current => reorderRows(current, order), focus);
+		return order.every((index, position) => index === position) ? undefined : order;
 	}
 
 	// ── Clipboard actions ──────────────────────────────────────────────────
@@ -2155,6 +2301,7 @@ export class GridController implements CsvSource {
 		if (cells.length === 0) return;
 		const { copied, table } = cutToClipboard(this.table, cells, this.hiddenRows, this.hiddenColumns);
 		void this.writeClipboard(copied);
+		if (this.baseTable) { this.writeProjectedCells(table); return; }
 		this.recordUndo();
 		this.table = table;
 		this.dirty = true;
@@ -2218,7 +2365,6 @@ export class GridController implements CsvSource {
 		"g",
 	);
 	let count = 0;
-	this.recordUndo();
 	const out = clone(this.table);
 	for (let row = 0; row < out.rows.length; row++) {
 		if (this.rowFilters.length && this.hiddenRows.has(row)) continue;
@@ -2245,6 +2391,11 @@ export class GridController implements CsvSource {
 			out.headers[col] = value.replace(pattern, replacement);
 		}
 	}
+	if (this.baseTable) {
+		this.writeProjectedCells(out, { renameHeaders: true });
+		return count;
+	}
+	this.recordUndo();
 	this.table = out;
 	if (count > 0) this.dirty = true;
 	this.render(this.showStatus);
@@ -2255,6 +2406,7 @@ export class GridController implements CsvSource {
 private clearSelection(): void {
 	const cells = this.getSelectedCells();
 	if (cells.length === 0) return;
+	if (this.baseTable) { this.writeProjectedCells(clearCells(this.table, cells, this.hiddenRows)); return; }
 		this.recordUndo();
 		this.table = clearCells(this.table, cells, this.hiddenRows);
 		this.dirty = true;
@@ -2264,11 +2416,17 @@ private clearSelection(): void {
 	}
 
 	private async pasteIntoSelection(): Promise<void> {
+		const baseline = this.table;
+		const combined = !!this.baseTable;
 		let text = "";
 		try {
 			text = await navigator.clipboard.readText();
 		} catch {
 			this.flashStatus("Clipboard read blocked");
+			return;
+		}
+		if (combined && baseline !== this.table) {
+			this.flashStatus("The CSV sources changed. Paste again.");
 			return;
 		}
 		if (!canPasteGrid(text, 0, 0)) return;
@@ -2290,11 +2448,10 @@ private clearSelection(): void {
 						col: Math.min(...targets.map((c) => c.col)),
 					}
 				: this.focus;
-		this.recordUndo();
-
 		// A single-value clipboard fills EVERY selected visible cell, the way Excel
 		// repeats a copied value across a multi-cell selection. A multi-cell
 		// grid on the clipboard pastes from the origin, skipping hidden rows.
+		let next: CsvTable;
 		if (grid.length === 1 && (grid[0]?.length ?? 0) === 1) {
 			const row = grid[0];
 			const value = row?.[0] ?? "";
@@ -2308,10 +2465,13 @@ private clearSelection(): void {
 			// Clone once for the whole paste instead of cloning per cell.
 			const out = clone(this.table);
 			for (const cell of cells) setCellInPlace(out, cell.row, cell.col, value);
-			this.table = reindexRagged(out, out.headers.length);
+			next = reindexRagged(out, out.headers.length);
 		} else {
-			this.table = pasteGrid(this.table, grid, origin, this.hiddenRows, this.hiddenColumns);
+			next = pasteGrid(this.table, grid, origin, this.hiddenRows, this.hiddenColumns);
 		}
+		if (this.baseTable) { this.writeProjectedCells(next); return; }
+		this.recordUndo();
+		this.table = next;
 		this.dirty = true;
 
 		const keepScroll = this.containerEl.querySelector<HTMLElement>(
@@ -2964,6 +3124,11 @@ private clearSelection(): void {
 	/** Moves a column and re-keys manual widths together, so a manual width
 	 * follows its column instead of leaking onto the column that took its place. */
 	private moveColumnLive(from: number, to: number): void {
+		if (this.baseTable) {
+			this.updateSourceColumns([from, to], (table, columns) => columns.length === 2
+				? moveColumn(table, columns[0]!, columns[1]!) : table);
+			return;
+		}
 		const next: ManualWidths = {};
 		const widths = this.table.headers.map((_, i) => this.manualWidths[i]);
 		const [w] = widths.splice(from, 1);
@@ -3119,6 +3284,10 @@ private clearSelection(): void {
 	if (!this.hiddenRows.has(this.focus.row) && isBooleanCell && (event.key === "Enter" || event.key === " ")) {
 		event.preventDefault();
 		const next = focusedValue === "true" ? "false" : "true";
+		if (this.baseTable) {
+			this.writeProjectedCells(setCell(this.table, this.focus.row, this.focus.col, next));
+			return;
+		}
 		this.recordUndo();
 		this.table = setCell(this.table, this.focus.row, this.focus.col, next);
 		this.dirty = true;
@@ -3253,22 +3422,40 @@ private clearSelection(): void {
 
 	renameColumn(col: number, name: string): void {
 		if (col < 0 || col >= columnCount(this.table) || (this.table.headers[col] ?? "") === name) return;
+		if (this.baseTable) {
+			this.updateSourceColumns([col], (table, columns) => renameColumn(table, columns[0]!, name));
+			return;
+		}
 		this.mutate(table => renameColumn(table, col, name));
 	}
 
 	// ── Actions used by commands ───────────────────────────────────────────
 
 	addRow(): void {
+		const origin = this.sourceRow(this.focus.row);
+		if (origin) {
+			this.insertRowAt(origin.row + 1, origin);
+			return;
+		}
 		this.insertRowAt(Math.min(this.focus.row + 1, this.table.rows.length));
 	}
 
 	addRowAbove(): void {
+		const origin = this.sourceRow(this.focus.row);
+		if (origin) {
+			this.insertRowAt(origin.row, origin);
+			return;
+		}
 		this.insertRowAt(this.focus.row);
 	}
 
 	fillSelection(direction: "down" | "right"): void {
 		const cells = this.getSelectedCells();
 		if (cells.length === 0) return;
+		if (this.baseTable) {
+			this.writeProjectedCells(fillSelection(this.table, cells, direction, this.hiddenRows, this.hiddenColumns));
+			return;
+		}
 		this.mutate(
 			(t) => fillSelection(t, cells, direction, this.hiddenRows, this.hiddenColumns),
 			this.focus,
@@ -3394,27 +3581,124 @@ private clearSelection(): void {
 			return;
 		}
 		if (!updates.length) return;
-		this.mutate(table => {
+		const update = (table: CsvTable) => {
 			const next = clone(table);
 			for (const { col, value } of updates) setCellInPlace(next, index, col, value);
 			return reindexRagged(next, next.headers.length);
-		});
+		};
+		if (this.baseTable) this.writeProjectedCells(update(this.table));
+		else this.mutate(update);
 		this.containerEl.focus({ preventScroll: true });
 	}
 
 	private duplicateRow(row: number): void {
 		if (!this.table.rows[row]) return;
+		if (this.baseTable) {
+			const origin = this.sourceRow(row);
+			if (origin) this.writeSourceRows([{ source: origin.source, update: table => duplicateRow(table, origin.row) }]);
+			return;
+		}
 		this.mutate(table => duplicateRow(table, row), { row: row + 1, col: this.focus.col });
 	}
 
 	removeRow(): void {
 		const rows = [...new Set(this.getSelectedCells().map(cell => cell.row))];
 		if (rows.length === 0) return;
+		if (this.baseTable) {
+			const bySource = new Map<number, number[]>();
+			for (const row of rows) {
+				const origin = this.sourceRow(row);
+				if (!origin) continue;
+				const selected = bySource.get(origin.source) ?? [];
+				selected.push(origin.row);
+				bySource.set(origin.source, selected);
+			}
+			this.writeSourceRows([...bySource].map(([source, selected]) => ({
+				source, update: table => deleteRows(table, selected),
+			})));
+			return;
+		}
 		this.mutate((t) => deleteRows(t, rows), this.focus);
 	}
 
+	private sourceRow(row: number) {
+		return this.combinedRowOrigin?.(this.table.fileRows?.[row] ?? row);
+	}
+
+	private writeSourceRows(updates: { source: number; update: (table: CsvTable) => CsvTable }[]): void {
+		const write = this.host.writeCombinedRows;
+		if (updates.length && write) this.runSourceWrite(() => write(updates));
+	}
+
+	private runSourceWrite(write: () => Promise<void>): void {
+		if (this.editor || this.combinedWrite) return;
+		this.combinedWrite = write().catch((error: unknown) => {
+			new Notice(error instanceof Error ? error.message : "Could not save the row changes.");
+		}).then(() => this.host.onCombinedEditEnd?.(true)).finally(() => {
+			this.combinedWrite = undefined;
+		});
+	}
+
+	private writeProjectedCells(next: CsvTable, options?: { renameHeaders: boolean }): void {
+		const before = this.table;
+		const columnOrigin = this.combinedColumnOrigin;
+		const newRows = Math.max(0, next.rows.length - before.rows.length);
+		const bySource = new Map<number, { row: number; col: number; value: string }[]>();
+		for (const [index, cells] of next.rows.entries()) {
+			const prior = before.rows[index];
+			const origin = this.sourceRow(index);
+			const source = origin?.source ?? 0;
+			for (const [col, value] of cells.entries()) {
+				if (value === (prior?.[col] ?? "") && col < before.headers.length) continue;
+				const updates = bySource.get(source) ?? [];
+				updates.push({ row: origin?.row ?? index, col, value });
+				bySource.set(source, updates);
+			}
+		}
+		const changedHeaders = options?.renameHeaders
+			? next.headers.flatMap((name, col) => name === before.headers[col] ? [] : [{ col, name }]) : [];
+		const renames = new Map<number, { col: number; name: string }[]>();
+		for (let source = 0; source <= this.extraTables.length; source++) {
+			for (const { col, name } of changedHeaders) {
+				const index = columnOrigin?.(source, col);
+				if (index === undefined) continue;
+				const changes = renames.get(source) ?? [];
+				changes.push({ col: index, name });
+				renames.set(source, changes);
+			}
+		}
+		const sources = new Set([...bySource.keys(), ...renames.keys()]);
+		if (newRows) sources.add(0);
+		this.writeSourceRows([...sources].map(source => ({
+			source,
+			update: table => {
+				let output = clone(table);
+				for (const { col, name } of renames.get(source) ?? []) output = renameColumn(output, col, name);
+				const addedCols = new Map<number, number>();
+				const firstNewRow = output.rows.length;
+				if (source === 0) {
+					while (output.rows.length < firstNewRow + newRows) output = insertRow(output, output.rows.length);
+				}
+				for (const change of bySource.get(source) ?? []) {
+					let col = columnOrigin?.(source, change.col) ?? addedCols.get(change.col);
+					if (col === undefined) {
+						col = output.headers.length;
+						output = insertColumn(output, col, next.headers[change.col] ?? "");
+						addedCols.set(change.col, col);
+					}
+					const row = source === 0 && change.row >= before.rows.length
+						? firstNewRow + change.row - before.rows.length : change.row;
+					while (output.rows.length <= row) output = insertRow(output, output.rows.length);
+					setCellInPlace(output, row, col, change.value);
+				}
+				return reindexRagged(output, output.headers.length);
+			},
+		})));
+	}
+
 	addColumn(): void {
-		this.mutate((t) => insertColumn(t, this.focus.col + 1, "New column"), this.focus);
+		if (this.baseTable) this.insertColumnAt(this.focus.col + 1);
+		else this.mutate((t) => insertColumn(t, this.focus.col + 1, "New column"), this.focus);
 	}
 
 	/**
@@ -3423,6 +3707,17 @@ private clearSelection(): void {
 	 */
 	private insertColumnAt(at: number): void {
 		const clamped = Math.min(Math.max(at, 0), columnCount(this.table));
+		if (this.baseTable) {
+			const source = this.sourceRow(this.focus.row)?.source ?? 0;
+			const columnOrigin = this.combinedColumnOrigin;
+			const right = columnOrigin?.(source, clamped);
+			const left = columnOrigin?.(source, clamped - 1);
+			const names = new Set(this.table.headers.map(name => name.trim().toLowerCase()));
+			let name = "New column";
+			for (let index = 2; names.has(name.toLowerCase()); index++) name = `New column ${index}`;
+			this.writeSourceRows([{ source, update: table => insertColumn(table, right ?? (left === undefined ? table.headers.length : left + 1), name) }]);
+			return;
+		}
 		this.mutate((t) => insertColumn(t, clamped, "New column"), {
 			row: this.focus.row,
 			col: clamped,
@@ -3444,13 +3739,18 @@ private clearSelection(): void {
 	}
 
 	addRowAtStart(): void {
+		if (this.baseTable) {
+			this.insertRowAt(0);
+			return;
+		}
 		// A sorted view can display the first CSV record anywhere in the grid.
 		this.insertRowAt(Math.max(0, this.table.fileRows?.indexOf(0) ?? 0));
 	}
 
-	private insertRowAt(at: number): void {
-		this.mutate((t) => {
-			const next = insertRow(t, at);
+	private insertRowAt(at: number, origin?: CombinedRowOrigin): void {
+		const update = (t: CsvTable) => {
+			const index = Math.min(at, t.rows.length);
+			const next = insertRow(t, index);
 			const fill = (group: FilterGroup) => {
 				if (group.mode !== "all") return;
 				for (const item of group.items) {
@@ -3458,17 +3758,20 @@ private clearSelection(): void {
 					else if (item.operator === "is" && item.column !== undefined && item.value !== undefined) {
 						const col = viewColumn(t.headers, item.column);
 						const value = resolveFilterValue(item.value, this.viewFilterSourcePath);
-						if (col >= 0 && value !== undefined) setCellInPlace(next, at, col, value);
+						if (col >= 0 && value !== undefined) setCellInPlace(next, index, col, value);
 					}
 				}
 			};
 			this.rowFilters.forEach(fill);
 			return next;
-		}, { row: at, col: this.focus.col });
+		};
+		if (this.baseTable) this.writeSourceRows([{ source: origin?.source ?? 0, update }]);
+		else this.mutate(update, { row: at, col: this.focus.col });
 	}
 
 	addColumnAtEnd(): void {
 		const at = columnCount(this.table);
+		if (this.baseTable) { this.insertColumnAt(at); return; }
 		this.mutate((t) => insertColumn(t, at, "New column"), { row: this.focus.row, col: at });
 	}
 
@@ -3476,24 +3779,52 @@ private clearSelection(): void {
 		const selected = new Set(this.getSelectedCells().map(cell => cell.col));
 		const cols = headerColumn !== undefined && !selected.has(headerColumn) ? [headerColumn] : [...selected];
 		if (cols.length === 0) return;
+		if (this.baseTable) {
+			this.updateSourceColumns(cols, (table, columns) => deleteColumns(table, columns));
+			return;
+		}
 		this.mutate((t) => deleteColumns(t, cols), this.focus);
+	}
+
+	private updateSourceColumns(columns: number[], update: (table: CsvTable, mapped: number[]) => CsvTable): void {
+		const updates: { source: number; update: (table: CsvTable) => CsvTable }[] = [];
+		for (let source = 0; source <= this.extraTables.length; source++) {
+			const mapped = columns.flatMap(col => {
+				const index = this.combinedColumnOrigin?.(source, col);
+				return index === undefined ? [] : [index];
+			});
+			if (mapped.length) updates.push({ source, update: table => update(table, mapped) });
+		}
+		this.writeSourceRows(updates);
 	}
 
 	moveRowUp(): void {
 		if (this.hasViewOrder() || this.hiddenRows.has(this.focus.row) || this.hiddenRows.has(this.focus.row - 1)) return;
+		if (this.baseTable) { this.moveCombinedRow(-1); return; }
 		this.mutate((t) => moveRow(t, this.focus.row, this.focus.row - 1), this.focus);
 	}
 
 	moveRowDown(): void {
 		if (this.hasViewOrder() || this.hiddenRows.has(this.focus.row) || this.hiddenRows.has(this.focus.row + 1)) return;
+		if (this.baseTable) { this.moveCombinedRow(1); return; }
 		this.mutate((t) => moveRow(t, this.focus.row, this.focus.row + 1), this.focus);
 	}
 
+	private moveCombinedRow(offset: number): void {
+		const from = this.sourceRow(this.focus.row);
+		const to = this.sourceRow(this.focus.row + offset);
+		if (from && to && from.source === to.source) {
+			this.writeSourceRows([{ source: from.source, update: table => moveRow(table, from.row, to.row) }]);
+		}
+	}
+
 	moveColumnLeft(): void {
+		if (this.baseTable) { this.moveColumnLive(this.focus.col, this.focus.col - 1); return; }
 		this.mutate((t) => moveColumn(t, this.focus.col, this.focus.col - 1), this.focus);
 	}
 
 	moveColumnRight(): void {
+		if (this.baseTable) { this.moveColumnLive(this.focus.col, this.focus.col + 1); return; }
 		this.mutate((t) => moveColumn(t, this.focus.col, this.focus.col + 1), this.focus);
 	}
 

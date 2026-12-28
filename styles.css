@@ -2275,7 +2275,7 @@ body .workspace-leaf-content[data-type="super-csv-editor-view"] > .cg-note-toolb
 	margin: var(--size-4-3);
 }
 
-.notice:has(.super-csv-reading-undo) {
+.notice.super-csv-reading-undo-notice {
 	padding: var(--size-4-2) var(--size-4-3);
 }
 
@@ -2305,4 +2305,46 @@ body .workspace-leaf-content[data-type="super-csv-editor-view"] > .cg-note-toolb
 	color: var(--text-warning);
 	font-size: var(--font-ui-small);
 	padding: var(--size-4-2);
+}
+.super-csv-source-settings {
+	border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.super-csv-source-list {
+	max-height: min(24vh, 13rem);
+	overflow-y: auto;
+}
+
+.super-csv-editor-window.is-original-view.has-additional-csv-sources .super-csv-editor-view-actions > .super-csv-editor-search-button[aria-label="Search this sheet"] {
+	display: inline-flex;
+}
+
+.super-csv-source-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--size-4-2);
+	min-height: var(--input-height);
+}
+
+.super-csv-source-toggle {
+	display: flex;
+	align-items: center;
+	gap: var(--size-4-2);
+	min-width: 0;
+}
+
+.super-csv-source-name {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.super-csv-source-primary {
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+}
+
+.super-csv-source-toggle > input:not(:checked) + .super-csv-source-name {
+	color: var(--text-muted);
 }

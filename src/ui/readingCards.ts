@@ -303,10 +303,11 @@ export function registerReadingCards(plugin: Plugin): void {
 				const oldest = undoByFile.values().next();
 				if (!oldest.done) oldest.value();
 			}
-			const message = this.root.ownerDocument.createDocumentFragment();
+			const message = createFragment();
 			const content = message.createSpan({ cls: "super-csv-reading-undo", text: "Marked as read." });
 			const undo = content.createEl("button", { text: "Undo", attr: { type: "button" } });
 			const notice = new Notice(message, 0);
+			notice.containerEl.addClass("super-csv-reading-undo-notice");
 			const win = this.root.ownerDocument.defaultView;
 			const dismiss = () => {
 				if (undoByFile.get(file) !== dismiss) return;
