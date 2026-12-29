@@ -18,7 +18,7 @@ import { columnCount, parseCsv, writeCsvViews, type CsvTable } from "../parser/c
 import { editCombinedCsv, type CombinedCellOrigin } from "../parser/combinedCsv.ts";
 import { setCell } from "../parser/table.ts";
 import { detectDelimiter } from "../parser/detect.ts";
-import { availableViewName, configuredViews, csvViewFragment, displayedViewColumns, findNamedView, INITIAL_VIEW_NAME, ORIGINAL_VIEW_NAME, orderedViewColumnIndexes, savedViewFilter, viewColumn, viewColumnKey, viewColumns, viewColumnTypes, viewGroups, viewGroupSettings, viewSorts, viewSortSettings, viewWithSharedColumns, type SharedVirtualColumn, type VirtualColumnContents, type ButtonOptions, type SavedCsvView, type ViewColumnReference, type ViewColumnType, type ViewOrderRule } from "../parser/savedViews.ts";
+import { availableViewName, configuredViews, csvViewFragment, displayedViewColumns, findNamedView, INITIAL_VIEW_NAME, ORIGINAL_VIEW_NAME, orderedViewColumnIndexes, savedViewFilter, setViewSourcePaths, viewColumn, viewColumnKey, viewColumns, viewColumnTypes, viewGroups, viewGroupSettings, viewSorts, viewSortSettings, viewWithSharedColumns, type SharedVirtualColumn, type VirtualColumnContents, type ButtonOptions, type SavedCsvView, type ViewColumnReference, type ViewColumnType, type ViewOrderRule } from "../parser/savedViews.ts";
 import type { FilterGroup } from "../parser/viewFilters.ts";
 import { columnLabel, columnPresentation } from "./columnPresentation.ts";
 import { mountOrderingControls, type OrderingKind } from "./viewOrdering.ts";
@@ -42,8 +42,8 @@ interface PendingViewState {
 	selection?: ViewSelection;
 	fragment?: string;
 	sourcePath?: string;
-	additionalSources?: Map<string, string[]>;
-	hiddenSources?: Map<string, string[]>;
+	/** CSV sources kept in the workspace layout by earlier versions, before they moved into the CSV. */
+	legacySources?: { additional: Map<string, string[]>; hidden: Map<string, string[]> };
 }
 
 interface CsvSourceChange {
@@ -159,27 +159,24 @@ export class CsvView extends EditableFileView {
 		const selection = pending && pending.file === state.file ? pending.selection : this.activeViewName;
 		// Null identifies the built-in Original, even if an older CSV has a named view called Original.
 		const sourcePath = pending && pending.file === state.file ? pending.sourcePath : this.viewFilterSourcePath;
-		const additionalSources = pending && pending.file === state.file ? pending.additionalSources : this.additionalSources;
-		const hiddenSources = pending && pending.file === state.file ? pending.hiddenSources : this.hiddenSources;
 		if (!state.file) return state;
 		return {
 			...state,
 			...(selection && { csvView: selection === ORIGINAL_VIEW ? null : selection }),
 			...(sourcePath && { csvSourcePath: sourcePath }),
-			...(additionalSources?.size && { csvViewSources: Object.fromEntries(additionalSources) }),
-			...(hiddenSources?.size && { csvHiddenSources: Object.fromEntries(hiddenSources) }),
 		};
 	}
 
 	override async setState(state: unknown, result: ViewStateResult): Promise<void> {
 		const saved = state && typeof state === "object" ? state as { file?: unknown; csvView?: unknown; csvViewFragment?: unknown; csvSourcePath?: unknown; csvViewSources?: unknown; csvHiddenSources?: unknown } : {};
+		const legacyAdditional = readSourcePaths(saved.csvViewSources, false);
+		const legacyHidden = readSourcePaths(saved.csvHiddenSources, true);
 		const pending: PendingViewState = {
 			file: saved.file,
 			selection: saved.csvView === null ? ORIGINAL_VIEW : typeof saved.csvView === "string" ? saved.csvView : undefined,
 			fragment: typeof saved.csvViewFragment === "string" ? saved.csvViewFragment : undefined,
 			sourcePath: typeof saved.csvSourcePath === "string" ? saved.csvSourcePath : undefined,
-			additionalSources: readSourcePaths(saved.csvViewSources, false),
-			hiddenSources: readSourcePaths(saved.csvHiddenSources, true),
+			legacySources: legacyAdditional.size || legacyHidden.size ? { additional: legacyAdditional, hidden: legacyHidden } : undefined,
 		};
 		const previousFile = this.file;
 		this.pendingViewState = pending;
@@ -263,14 +260,13 @@ export class CsvView extends EditableFileView {
 		if (this.filterMenu) this.filterMenu.open = false;
 		const pending = this.pendingViewState?.file === file.path ? this.pendingViewState : undefined;
 		this.viewFilterSourcePath = pending?.sourcePath;
-		this.additionalSources = pending?.additionalSources ?? new Map<string, string[]>();
-		this.hiddenSources = pending?.hiddenSources ?? new Map<string, string[]>();
 		this.activeViewName = this.resolveViewSelection(pending);
 		this.syncSavedViews();
 		// The grid drops any filter on load, so the box must forget its query
 		// too or the two would disagree.
 		this.resetSearch();
 		this.linksPanel?.setFile(file.path);
+		if (pending?.legacySources) await this.adoptLegacySources(pending.legacySources);
 		void this.refreshAdditionalSources();
 	}
 
@@ -362,13 +358,16 @@ export class CsvView extends EditableFileView {
 		this.registerEvent(this.app.vault.on("create", refreshSource));
 		this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
 			if (!(file instanceof TFile) || ![...this.additionalSources.values()].some(paths => paths.includes(oldPath))) return;
+			const replacement = isCsvPath(file.path) ? [file.path] : [];
 			for (const [name, paths] of this.additionalSources) {
-				this.additionalSources.set(name, paths.flatMap(path => path !== oldPath ? [path] : isCsvPath(file.path) ? [file.path] : []));
+				this.additionalSources.set(name, paths.flatMap(path => path === oldPath ? replacement : [path]));
 			}
 			for (const [name, paths] of this.hiddenSources) {
-				this.hiddenSources.set(name, paths.flatMap(path => path !== oldPath ? [path] : isCsvPath(file.path) ? [file.path] : []));
+				this.hiddenSources.set(name, paths.flatMap(path => path === oldPath ? replacement : [path]));
 			}
-			this.app.workspace.requestSaveLayout();
+			void this.persistSourcePaths().catch(error => {
+				new Notice(error instanceof Error ? error.message : String(error));
+			});
 			void this.refreshAdditionalSources();
 		}));
 	}
@@ -485,6 +484,69 @@ export class CsvView extends EditableFileView {
 		return this.activeViewName === ORIGINAL_VIEW ? "" : this.activeViewName;
 	}
 
+	/**
+	 * Rebuilds the per-view source lists from the saved views, which is where
+	 * they live: the CSV footer keeps them alongside the view's other settings,
+	 * so they survive closing the pane and travel with the file.
+	 */
+	private syncSourcePaths(): void {
+		const views = this.grid?.getTable().savedViews ?? [];
+		const additional = new Map<string, string[]>();
+		const hidden = new Map<string, string[]>();
+		const read = (name: string, sources?: string[], hiddenSources?: string[]) => {
+			const paths = [...new Set((sources ?? []).filter(path => isCsvPath(path)))];
+			const hiddenPaths = [...new Set((hiddenSources ?? []).filter(path => path === "" || isCsvPath(path)))];
+			if (paths.length) additional.set(name, paths);
+			if (hiddenPaths.length) hidden.set(name, hiddenPaths);
+		};
+		for (const view of views) read(view.name, view.sources, view.hiddenSources);
+		if (views[0]) read("", views[0].originalSources, views[0].originalHiddenSources);
+		this.additionalSources = additional;
+		this.hiddenSources = hidden;
+	}
+
+	/** Writes the source lists held in memory into the CSV footer. */
+	private persistSourcePaths(): Promise<void> {
+		const file = this.file;
+		if (!file) return Promise.resolve();
+		return this.saveViewSettings(file, views => {
+			const names = new Set(views.map(view => view.name));
+			for (const name of new Set([...this.additionalSources.keys(), ...this.hiddenSources.keys()])) {
+				if (name !== "" && !names.has(name)) continue;
+				setViewSourcePaths(views, name, this.additionalSources.get(name) ?? [], this.hiddenSources.get(name) ?? []);
+			}
+		});
+	}
+
+	/**
+	 * Moves sources that versions before 0.0.16 kept in the workspace layout
+	 * into the CSV footer, so an open pane does not lose them on upgrade.
+	 */
+	private async adoptLegacySources(legacy: { additional: Map<string, string[]>; hidden: Map<string, string[]> }): Promise<void> {
+		const names = new Set(this.getViews().map(view => view.name));
+		let changed = false;
+		for (const [name, paths] of legacy.additional) {
+			if ((name !== "" && !names.has(name)) || this.additionalSources.get(name)?.length) continue;
+			const valid = paths.filter(path => isCsvPath(path) && path !== this.file?.path);
+			if (!valid.length) continue;
+			this.additionalSources.set(name, valid);
+			changed = true;
+		}
+		for (const [name, paths] of legacy.hidden) {
+			if ((name !== "" && !names.has(name)) || this.hiddenSources.get(name)?.length) continue;
+			const valid = paths.filter(path => path === "" || isCsvPath(path));
+			if (!valid.length) continue;
+			this.hiddenSources.set(name, valid);
+			changed = true;
+		}
+		if (!changed) return;
+		try {
+			await this.persistSourcePaths();
+		} catch {
+			new Notice("Could not save the CSV sources to this file.");
+		}
+	}
+
 	private async refreshAdditionalSources(): Promise<void> {
 		const grid = this.grid;
 		const file = this.file;
@@ -599,7 +661,11 @@ export class CsvView extends EditableFileView {
 		setIcon(summary.createSpan("super-csv-editor-filter-disclosure"), "chevron-right");
 		summary.createSpan({ text: "CSV sources" });
 		const list = section.createDiv("super-csv-source-list");
-		const update = async (change: () => void) => {
+		const current = () => ({
+			sources: this.additionalSources.get(view) ?? [],
+			hidden: this.hiddenSources.get(view) ?? [],
+		});
+		const update = async (sources: string[], hidden: string[]) => {
 			if (this.file !== file || this.currentSourceKey() !== view) return;
 			this.commitPendingEdit();
 			await this.grid?.waitForCombinedWrite();
@@ -608,21 +674,21 @@ export class CsvView extends EditableFileView {
 				render();
 				return;
 			}
-			change();
-			this.app.workspace.requestSaveLayout();
+			try {
+				// Sources belong to the view, so they are saved with its other
+				// settings in the CSV instead of the pane's workspace state.
+				await this.saveViewSettings(file, views => setViewSourcePaths(views, view, sources, hidden));
+			} catch (error) {
+				new Notice(error instanceof Error ? error.message : String(error));
+			}
+			render();
 			await this.refreshAdditionalSources();
-		};
-		const setHidden = (path: string, hide: boolean) => {
-			const hidden = new Set(this.hiddenSources.get(view));
-			if (hide) hidden.add(path);
-			else hidden.delete(path);
-			if (hidden.size) this.hiddenSources.set(view, [...hidden]);
-			else this.hiddenSources.delete(view);
 		};
 		const render = () => {
 			list.empty();
-			const paths = (this.additionalSources.get(view) ?? []).filter(path => path !== file.path);
-			const hidden = new Set(this.hiddenSources.get(view));
+			const { sources: storedSources, hidden: storedHidden } = current();
+			const paths = storedSources.filter(path => path !== file.path);
+			const hidden = new Set(storedHidden);
 			for (const path of ["", ...paths]) {
 				const fullPath = path || file.path;
 				const label = fullPath.split("/").pop() ?? fullPath;
@@ -632,31 +698,28 @@ export class CsvView extends EditableFileView {
 				checkbox.checked = !hidden.has(path);
 				toggle.createSpan({ cls: "super-csv-source-name", text: label });
 				checkbox.onchange = () => {
-					const isHidden = !checkbox.checked;
-					void update(() => setHidden(path, isHidden));
+					const { sources, hidden: currentHidden } = current();
+					const next = new Set(currentHidden);
+					if (checkbox.checked) next.delete(path);
+					else next.add(path);
+					void update(sources, [...next]);
 				};
 				if (path) {
 					const remove = row.createEl("button", { cls: "clickable-icon", attr: { type: "button", title: "Remove source", "aria-label": "Remove " + fullPath } });
 					setIcon(remove, "x");
-					remove.onclick = () => void update(() => {
-						const next = (this.additionalSources.get(view) ?? []).filter(source => source !== path);
-						if (next.length) this.additionalSources.set(view, next);
-						else this.additionalSources.delete(view);
-						setHidden(path, false);
-						render();
-					});
+					remove.onclick = () => {
+						const { sources, hidden: currentHidden } = current();
+						void update(sources.filter(source => source !== path), currentHidden.filter(source => source !== path));
+					};
 				} else {
 					row.createSpan({ cls: "super-csv-source-primary", text: "Primary" });
 				}
 			}
 		};
 		this.toolbarButton(section, "Add CSV", "plus", () => {
-			const paths = this.additionalSources.get(view) ?? [];
-			const files = this.app.vault.getFiles().filter(source => source !== file && isCsvPath(source.path) && !paths.includes(source.path));
-			new CsvSourcePicker(this.app, files, source => void update(() => {
-				this.additionalSources.set(view, [...new Set([...(this.additionalSources.get(view) ?? []), source.path])]);
-				render();
-			})).open();
+			const { sources, hidden } = current();
+			const files = this.app.vault.getFiles().filter(source => source !== file && isCsvPath(source.path) && !sources.includes(source.path));
+			new CsvSourcePicker(this.app, files, source => void update([...new Set([...sources, source.path])], hidden)).open();
 		});
 		render();
 	}
@@ -1111,6 +1174,7 @@ export class CsvView extends EditableFileView {
 	}
 
 	private syncSavedViews(): void {
+		this.syncSourcePaths();
 		const views = this.getViews();
 		const current = this.currentView(views);
 		if (current) this.activeViewName = current.name;
@@ -1250,9 +1314,14 @@ export class CsvView extends EditableFileView {
 			menu.addSeparator();
 			menu.addItem(item => item.setTitle("Delete view").setIcon("trash-2").setWarning(true).onClick(() => run(async () => {
 				await this.saveViewSettings(file, views => {
-					views.splice(this.viewIndex(views, current), 1);
+					const removed = views.splice(this.viewIndex(views, current), 1)[0];
 					const first = views[0];
 					if (first && current.default) views[0] = { ...first, default: true };
+					// The first footer view also carries the Original view's sources.
+					if (removed && (removed.originalSources?.length || removed.originalHiddenSources?.length)) {
+						if (views[0]) views[0] = { ...views[0], originalSources: removed.originalSources, originalHiddenSources: removed.originalHiddenSources };
+						else views.push({ name: INITIAL_VIEW_NAME, default: true, originalSources: removed.originalSources, originalHiddenSources: removed.originalHiddenSources });
+					}
 				});
 				if (this.viewPicker?.open && panel.contains(more)) back();
 			})));
@@ -1347,7 +1416,8 @@ export class CsvView extends EditableFileView {
 				const view = views[i]!;
 				if (view.allViewFilters || view.sharedVirtualColumns) views[i] = { ...view, allViewFilters: undefined, sharedVirtualColumns: undefined };
 			}
-			if (!virtualColumns.length && views.length === 1 && first?.name === INITIAL_VIEW_NAME && !savedViewFilter(first) && !allFilters && !viewSorts(first).length && first.group === undefined && !first.hideRowNumbers && !first.hideEmptyColumns && !first.hiddenColumns?.length && !first.hiddenColumnTitles?.length && !first.columnOrder?.length && !first.columnFormulas?.length && !first.columnTypes?.length && first.limit === undefined && first.minColumnWidth === undefined && first.maxColumnWidth === undefined) views.pop();
+			const keepsSources = !!(first && (first.sources?.length || first.hiddenSources?.length || first.originalSources?.length || first.originalHiddenSources?.length));
+			if (!virtualColumns.length && !keepsSources && views.length === 1 && first?.name === INITIAL_VIEW_NAME && !savedViewFilter(first) && !allFilters && !viewSorts(first).length && first.group === undefined && !first.hideRowNumbers && !first.hideEmptyColumns && !first.hiddenColumns?.length && !first.hiddenColumnTitles?.length && !first.columnOrder?.length && !first.columnFormulas?.length && !first.columnTypes?.length && first.limit === undefined && first.minColumnWidth === undefined && first.maxColumnWidth === undefined) views.pop();
 			return writeCsvViews(current, table, delimiter, views);
 		});
 		const grid = this.grid;

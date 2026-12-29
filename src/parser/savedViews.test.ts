@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { csvDataText, parseCsv, preserveCsvViews, stringifyCsv, writeCsvViews } from "./csv.ts";
-import { VIEW_MARKER, viewGroupSettings, viewGroups, viewSortSettings, viewSorts, type SavedCsvView } from "./savedViews.ts";
+import { VIEW_MARKER, setViewSourcePaths, viewGroupSettings, viewGroups, viewSortSettings, viewSorts, viewSourcePaths, type SavedCsvView } from "./savedViews.ts";
 import { insertColumn, insertRow, setCell } from "./table.ts";
 
 const pending: SavedCsvView = {
@@ -97,4 +97,39 @@ void test("additional sort rules and descending groups round-trip alongside lega
 	assert.deepEqual(viewSorts(multi), sorts);
 	assert.deepEqual(viewGroups(multi), groups);
 	assert.deepEqual(multi?.sort, sorts[0]);
+});
+
+void test("CSV sources are stored per view and for the Original view, and survive cell edits", () => {
+	const data = "Task,Status\nA,Pending";
+	const original: SavedCsvView = { name: "View", default: true, originalSources: ["Notes/Extra.csv"], originalHiddenSources: [""] };
+	const view: SavedCsvView = { ...pending, sources: ["Notes/Other.csv"], hiddenSources: ["Notes/Other.csv", ""] };
+	const text = writeCsvViews(data, parseCsv(data, ","), ",", [original, view]);
+	const stored = parseCsv(text, ",").savedViews;
+	assert.deepEqual(stored, [original, view]);
+	assert.deepEqual(viewSourcePaths(stored ?? [], pending.name), { sources: ["Notes/Other.csv"], hiddenSources: ["Notes/Other.csv", ""] });
+	assert.deepEqual(viewSourcePaths(stored ?? [], ""), { sources: ["Notes/Extra.csv"], hiddenSources: [""] });
+	const edited = preserveCsvViews(text, "Task,Status\nA,Done", ",");
+	assert.deepEqual(parseCsv(edited, ",").savedViews, [original, view]);
+});
+
+void test("setting or clearing a view's sources keeps the rest of its settings", () => {
+	const views: SavedCsvView[] = [{ name: "View", default: true }, { ...pending, sort: { column: "Task", direction: "asc" } }];
+	setViewSourcePaths(views, pending.name, ["A.csv", "B.csv", "A.csv"], ["B.csv"]);
+	setViewSourcePaths(views, "", ["C.csv"], []);
+	assert.deepEqual(viewSourcePaths(views, pending.name), { sources: ["A.csv", "B.csv"], hiddenSources: ["B.csv"] });
+	assert.deepEqual(viewSourcePaths(views, ""), { sources: ["C.csv"], hiddenSources: [] });
+	assert.deepEqual(views[1]?.sort, { column: "Task", direction: "asc" });
+	assert.equal(views[1]?.originalSources, undefined);
+	setViewSourcePaths(views, pending.name, [], []);
+	assert.equal(views[1]?.sources, undefined);
+	assert.equal(views[1]?.hiddenSources, undefined);
+	assert.throws(() => setViewSourcePaths(views, "Missing", ["D.csv"], []), /changed elsewhere/);
+});
+
+void test("a footer with a non-CSV source is treated as ordinary data", () => {
+	const data = "Task,Status\nA,Pending";
+	const text = writeCsvViews(data, parseCsv(data, ","), ",", [pending]);
+	const forged = text.replace(/@super-csv-views:v1 .*"$/, `@super-csv-views:v1 ${JSON.stringify([{ ...pending, sources: ["Notes/Page.md"] }])}"`);
+	assert.equal(parseCsv(forged, ",").rows.length, parseCsv(text, ",").rows.length + 1);
+	assert.equal(parseCsv(forged, ",").savedViews, undefined);
 });

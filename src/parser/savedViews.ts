@@ -35,6 +35,13 @@ export interface SavedCsvView {
 	sorts?: ViewOrderRule[];
 	group?: string;
 	groupDirection?: ViewOrderRule["direction"];
+	/** Additional CSV files combined into this view, by vault path. */
+	sources?: string[];
+	/** Combined sources hidden in this view. An empty path hides the file's own rows. */
+	hiddenSources?: string[];
+	/** Sources of the built-in Original view, kept on the first footer view like allViewFilters. */
+	originalSources?: string[];
+	originalHiddenSources?: string[];
 }
 
 export interface ViewColumnReference {
@@ -252,6 +259,37 @@ export function savedViewFilter(view?: SavedCsvView): FilterGroup | undefined {
 	return { mode: "all", items: [title, ...rules] };
 }
 
+/** A stored source path, or the empty path that marks the file's own rows as hidden. */
+function isSourcePath(value: unknown): value is string {
+	return typeof value === "string" && value.length > 0 && /\.csv$/i.test(value);
+}
+
+function isHiddenSourcePath(value: unknown): value is string {
+	return value === "" || isSourcePath(value);
+}
+
+/** Reads the CSV sources attached to one view; the built-in Original view keeps them on the first footer view. */
+export function viewSourcePaths(views: readonly SavedCsvView[], name: string): { sources: string[]; hiddenSources: string[] } {
+	const holder = name === "" ? views[0] : views.find(view => view.name === name);
+	const sources = name === "" ? holder?.originalSources : holder?.sources;
+	const hiddenSources = name === "" ? holder?.originalHiddenSources : holder?.hiddenSources;
+	return { sources: [...(sources ?? [])], hiddenSources: [...(hiddenSources ?? [])] };
+}
+
+/** Attaches CSV sources to one view, replacing its previous list. */
+export function setViewSourcePaths(views: SavedCsvView[], name: string, sources: readonly string[], hiddenSources: readonly string[]): void {
+	const index = name === "" ? 0 : views.findIndex(view => view.name === name);
+	const holder = views[index];
+	if (!holder || (name === "" && views.length === 0)) throw new Error("This view changed elsewhere. Open its settings again.");
+	const clean = (paths: readonly string[]) => {
+		const unique = [...new Set(paths)];
+		return unique.length ? unique : undefined;
+	};
+	views[index] = name === ""
+		? { ...holder, originalSources: clean(sources), originalHiddenSources: clean(hiddenSources) }
+		: { ...holder, sources: clean(sources), hiddenSources: clean(hiddenSources) };
+}
+
 function columnOption(value: unknown): value is { column: string } {
 	return !!value && typeof value === "object" && "column" in value && typeof value.column === "string";
 }
@@ -304,7 +342,7 @@ function isColumnFormula(value: unknown): value is { column: ViewColumnReference
 
 function isView(value: unknown): value is SavedCsvView {
 	if (!value || typeof value !== "object") return false;
-	const { name, default: isDefault, hideRowNumbers, hideEmptyColumns, noteTitleSearch, hiddenColumns, hiddenColumnTitles, columnOrder, columnFormulas, columnButtons, sharedVirtualColumns, shownVirtualColumns, columnTypes, minColumnWidth, maxColumnWidth, limit, filter, filters, allViewFilters, sort, sorts, group, groupDirection } = value as Record<string, unknown>;
+	const { name, default: isDefault, hideRowNumbers, hideEmptyColumns, noteTitleSearch, hiddenColumns, hiddenColumnTitles, columnOrder, columnFormulas, columnButtons, sharedVirtualColumns, shownVirtualColumns, columnTypes, minColumnWidth, maxColumnWidth, limit, filter, filters, allViewFilters, sort, sorts, group, groupDirection, sources, hiddenSources, originalSources, originalHiddenSources } = value as Record<string, unknown>;
 	return typeof name === "string" && name.trim() !== "" &&
 		(isDefault === undefined || typeof isDefault === "boolean") &&
 		(hideRowNumbers === undefined || typeof hideRowNumbers === "boolean") &&
@@ -328,7 +366,11 @@ function isView(value: unknown): value is SavedCsvView {
 		(sort === undefined || isOrderRule(sort)) &&
 		(sorts === undefined || (Array.isArray(sorts) && sorts.every(isOrderRule))) &&
 		(group === undefined || typeof group === "string") &&
-		(groupDirection === undefined || isDirection(groupDirection));
+		(groupDirection === undefined || isDirection(groupDirection)) &&
+		(sources === undefined || (Array.isArray(sources) && sources.every(isSourcePath))) &&
+		(hiddenSources === undefined || (Array.isArray(hiddenSources) && hiddenSources.every(isHiddenSourcePath))) &&
+		(originalSources === undefined || (Array.isArray(originalSources) && originalSources.every(isSourcePath))) &&
+		(originalHiddenSources === undefined || (Array.isArray(originalHiddenSources) && originalHiddenSources.every(isHiddenSourcePath)));
 }
 
 export function readSavedViews(row: string[] | undefined): SavedCsvView[] | undefined {

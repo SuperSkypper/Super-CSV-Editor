@@ -7,6 +7,24 @@ export function setIcon(element: HTMLElement, id: string): void {
 	element.setAttribute("data-icon", id);
 }
 
+/** The grid checks `Platform.isMobile` to let a tap on a link open it; a check flips `__MOBILE__`. */
+export const Platform = {
+	get isMobile(): boolean {
+		return (globalThis as { __MOBILE__?: boolean }).__MOBILE__ === true;
+	},
+	get isDesktop(): boolean {
+		return !this.isMobile;
+	},
+	get isMobileApp(): boolean {
+		return this.isMobile;
+	},
+	get isDesktopApp(): boolean {
+		return !this.isMobile;
+	},
+	isIosApp: false,
+	isAndroidApp: false,
+};
+
 export class Notice {
 	constructor(public message: string) {}
 	setMessage(): this {
@@ -24,14 +42,32 @@ export class Modal {
 	contentEl: HTMLElement = document.body;
 }
 
+/** The CSV source picker extends it; a check can pick from the last opened modal. */
+export class FuzzySuggestModal<T> extends Modal {
+	override open(): void {
+		const g = globalThis as { __MODALS__?: unknown[] };
+		g.__MODALS__ = (g.__MODALS__ ?? []).concat(this);
+	}
+	setPlaceholder(): void {}
+	getItems(): T[] {
+		return [];
+	}
+	getItemText(): string {
+		return "";
+	}
+	onChooseItem(): void {}
+}
+
 export class Menu {
 	items: MenuItem[] = [];
+	/** Every menu created is recorded so a check can assert on its items. */
+	constructor() {
+		const g = globalThis as { __MENUS__?: Menu[] };
+		g.__MENUS__ = (g.__MENUS__ ?? []).concat(this);
+	}
 	/** Records every menu built for an event so a check can assert on it. */
 	static forEvent(_evt: unknown): Menu {
-		const menu = new Menu();
-		const g = globalThis as { __MENUS__?: Menu[] };
-		g.__MENUS__ = (g.__MENUS__ ?? []).concat(menu);
-		return menu;
+		return new Menu();
 	}
 	addItem(configure: (item: MenuItem) => unknown): this {
 		const item = new MenuItem();

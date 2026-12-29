@@ -46,7 +46,7 @@ withGrid(async () => {
 
 	const app = window.__APP__;
 	const file = { path: "tasks.csv", basename: "tasks", name: "tasks.csv" };
-	const plugin = { settings: { delimiter: ",", autoFitColumns: false } };
+	const plugin = { settings: { delimiter: ",", autoFitColumns: false }, saveView: async () => true };
 	let stored = csv;
 	app.vault.read = async () => stored;
 	app.vault.modify = async (_, text) => { stored = text; };

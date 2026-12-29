@@ -1,3 +1,8 @@
+# Changelog - v0.0.16
+
+- Store a view's CSV sources in the CSV file, so the additional sources stay when you close and reopen the view.
+- Open wikilinks inside cells with a tap on mobile, and from Open link in the cell menu.
+
 # Changelog - v0.0.15
 
 - Combine CSV sources in a saved view, toggle their visibility, and save edits back to the source files.

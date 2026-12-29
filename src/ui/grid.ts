@@ -6,6 +6,7 @@ import { combineCsvTables, type CombinedCellOrigin, type CombinedRowOrigin } fro
 import {
 	Modal,
 	Notice,
+	Platform,
 	Setting,
 	Menu,
 	setIcon,
@@ -1888,7 +1889,10 @@ export class GridController implements CsvSource {
 			if (wikiLink) {
 				event.preventDefault();
 				event.stopPropagation();
-				if (event.ctrlKey || event.metaKey) {
+				// Desktop keeps Ctrl/Cmd for links so a plain click still selects the
+				// cell. Mobile has no modifier, so a tap on the link opens it the way
+				// a tap on a link opens a note in reading view.
+				if (event.ctrlKey || event.metaKey || Platform.isMobile) {
 					const linkTarget = wikiLink.dataset.target;
 					if (linkTarget) {
 						this.openWikilink(
@@ -1948,6 +1952,19 @@ export class GridController implements CsvSource {
 
 		const menu = new Menu();
 		if (hasLink) {
+			const wikiTarget = linkEl?.dataset?.target;
+			menu.addItem((item) =>
+				item
+					.setTitle("Open link")
+					.setIcon("external-link")
+					.onClick(() => {
+						if (linkEl?.classList.contains("super-csv-editor-wikilink")) {
+							if (wikiTarget) this.openWikilink(wikiTarget, linkEl.dataset.heading, linkEl.dataset.blockId);
+						} else {
+							this.openExternalUrl(linkTarget);
+						}
+					}),
+			);
 			menu.addItem((item) =>
 				item
 					.setTitle("Copy link")
