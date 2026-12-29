@@ -1998,14 +1998,6 @@ body .workspace-leaf-content[data-type="super-csv-editor-view"] > .cg-note-toolb
 	line-height: 1.5;
 }
 
-/* Same treatment as the grid's own unresolved wikilinks: grey and dotted, so a
- * target that does not exist yet is distinguishable from one that does. */
-.super-csv-editor-links-unresolved {
-	color: var(--text-muted);
-	text-decoration: none;
-	border-bottom: 1px dotted var(--text-faint);
-}
-
 .super-csv-editor-button-rule-section,
 .super-csv-editor-button-rule-list,
 .super-csv-editor-button-rule-fields {
