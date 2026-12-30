@@ -332,7 +332,10 @@ body.super-csv-editor-col-dragging {
 	position: absolute;
 	top: 0;
 	left: 0;
-	width: 100%;
+	/* AUTO, not 100%: an explicit width disables `field-sizing: content`, so a
+	   long value stayed in a cell-wide box and was clipped and scrolled. With
+	   auto the editor grows to show the whole value, bounded by max-width. */
+	width: auto;
 	min-height: 100%;
 	/* The embed container sets user-select:none so a drag cannot grab the
 	   surrounding wikilink; a real input must override that or text inside it
@@ -343,7 +346,9 @@ body.super-csv-editor-col-dragging {
 	   flush against the cell instead of floating like a separate window. */
 	field-sizing: content;
 	min-width: max(100%, 24ch);
-	max-width: min(90vw, 80ch);
+	/* The pane is a size container, so the editor also stops at its width
+	   instead of reaching past it and making the grid scroll to stay focused. */
+	max-width: min(90vw, 80ch, calc(100cqw - 16px));
 	margin: 0;
 	padding: 4px 10px;
 	border: 2px solid var(--interactive-accent);
@@ -625,9 +630,11 @@ body.super-csv-editor-col-dragging {
 
 .super-csv-editor-suggest-name {
 	color: var(--text-normal);
-	white-space: nowrap;
-	overflow: hidden;
-	text-overflow: ellipsis;
+	line-height: 1.3;
+	/* Wrap instead of an ellipsis: a note name longer than the list's width
+	   has to stay readable, not become "…Game…". */
+	white-space: normal;
+	overflow-wrap: anywhere;
 }
 
 .super-csv-editor-suggest-note {
@@ -638,9 +645,8 @@ body.super-csv-editor-col-dragging {
 .super-csv-editor-suggest-path {
 	color: var(--text-faint);
 	font-size: var(--font-ui-smaller);
-	white-space: nowrap;
-	overflow: hidden;
-	text-overflow: ellipsis;
+	line-height: 1.25;
+	overflow-wrap: anywhere;
 }
 /*
  * The open-CSV window splits into the grid and a links panel.

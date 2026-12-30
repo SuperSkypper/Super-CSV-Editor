@@ -149,8 +149,11 @@ export class LinkSuggestPopover {
 		if (!this.el) return;
 		const rect = textarea.getBoundingClientRect();
 		this.el.style.top = `${rect.bottom + 2}px`;
-		// Never wider than the window, and never hanging off its right edge.
-		const width = Math.min(rect.width, 420);
+		// Wide enough to read a full note name, never wider than the window and
+		// never hanging off its right edge. A tiny column used to shrink the
+		// list to a sliver that cut every title to a few letters.
+		const maxWidth = Math.min(460, window.innerWidth - 16);
+		const width = Math.min(Math.max(rect.width, 340), maxWidth);
 		const left = Math.min(rect.left, window.innerWidth - width - 8);
 		this.el.style.width = `${width}px`;
 		this.el.style.left = `${Math.max(left, 4)}px`;

@@ -1,7 +1,7 @@
 {
 	"id": "super-csv-editor",
 	"name": "Super CSV Editor",
-	"version": "0.0.16",
+	"version": "0.0.17",
 	"minAppVersion": "1.10.0",
 	"description": "Edit CSV files in a spreadsheet grid with fast cell editing and keyboard navigation.",
 	"author": "@SuperSkypper",

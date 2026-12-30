@@ -93,9 +93,31 @@ withGrid(() => {
 		"accepted=" + JSON.stringify(accepted),
 	);
 
+	// A long note name typed in a narrow cell: the list must be wide enough to
+	// read the title, and the title must wrap instead of being cut.
+	const longName = "{170910-0000} 🔴 Gameplay = The Crew = Aleatoriedade 040 🎬STZ✅🗑️";
+	const narrowVault = { vault: { getFiles: () => [{ path: "Projects/" + longName + ".md", basename: longName }] } };
+	const longPopover = new window.__GRID__.LinkSuggestPopover(narrowVault, () => {});
+	const narrow = document.createElement("textarea");
+	narrow.style.width = "120px";
+	document.body.appendChild(narrow);
+	narrow.value = "[[Game";
+	narrow.selectionStart = narrow.value.length;
+	longPopover.update(narrow);
+	const narrowBox = document.querySelector(".super-csv-editor-suggest");
+	const narrowName = narrowBox.querySelector(".super-csv-editor-suggest-name");
+	const narrowWidth = narrowBox.getBoundingClientRect().width;
+	check("narrow cell still gets a readable list", narrowWidth >= 340, "width=" + narrowWidth);
+	check(
+		"the note name wraps instead of being ellipsized",
+		getComputedStyle(narrowName).whiteSpace === "normal" && narrowName.textContent === longName,
+		"whiteSpace=" + getComputedStyle(narrowName).whiteSpace,
+	);
+	longPopover.close();
+
 	popover.close();
 	return { results };
-}).then(({ results }) => {
+}, { loadStyles: true }).then(({ results }) => {
 	let failed = 0;
 	for (const { name, ok } of results) {
 		if (!ok) failed++;

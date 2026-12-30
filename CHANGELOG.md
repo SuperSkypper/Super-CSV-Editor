@@ -1,3 +1,9 @@
+# Changelog - v0.0.17
+
+- Stop a long cell value from spilling over the next columns after editing a cell.
+- Grow the cell editor to show the whole value while editing instead of clipping it to the column width.
+- Show the full note name in the `[[` suggestion list by widening it and wrapping long names.
+
 # Changelog - v0.0.16
 
 - Store a view's CSV sources in the CSV file, so the additional sources stay when you close and reopen the view.

@@ -1024,7 +1024,12 @@ export class GridController implements CsvSource {
 
 		const value = this.table.rows[row]?.[col] ?? "";
 		// The editor lives INSIDE the cell and fills it, so no separate popup
-		// window ever appears over the grid.
+		// window ever appears over the grid. The rendered content is removed
+		// while editing: an editing cell lets its box overflow (the editor can
+		// grow past the column), and a long wikilink left behind would paint
+		// over the neighbouring cells on top of their own text. It is
+		// re-rendered when the editor closes.
+		cell.empty();
 		const editor = cell.createEl("textarea", { cls: EDITOR_CLASS });
 		editor.value = value;
 		editor.spellcheck = false;
@@ -1128,6 +1133,9 @@ export class GridController implements CsvSource {
 		const editor = this.editor;
 		const origin = this.editorOrigin;
 		if (!editor || !origin) return;
+		// Captured now: renderCell below can detach the editor from its cell
+		// before the closing cleanup runs.
+		const cellEl = editor.parentElement;
 		if (this.combinedCellWriter) {
 			if (this.combinedWrite) return;
 			const value = editor.value;
@@ -1139,15 +1147,14 @@ export class GridController implements CsvSource {
 				this.editorOrigin = null;
 				this.suggest?.close();
 				this.suggest = null;
-				editor.parentElement?.classList.remove("is-editing");
+				cellEl?.classList.remove("is-editing");
 				editor.remove();
-				if (changed) {
-					this.table = setCell(this.table, origin.row, origin.col, value);
-					const cell = this.cellByKey.get(`${origin.row}:${origin.col}`);
-					if (cell) {
-						cell.classList.toggle("is-empty", value === "");
-						this.renderCell(cell, value);
-					}
+				if (changed) this.table = setCell(this.table, origin.row, origin.col, value);
+				const cell = this.cellByKey.get(`${origin.row}:${origin.col}`);
+				if (cell) {
+					const next = this.table.rows[origin.row]?.[origin.col] ?? "";
+					cell.classList.toggle("is-empty", next === "");
+					this.renderCell(cell, next);
 				}
 				if (reclaimFocus && editor.ownerDocument.activeElement === editor.ownerDocument.body) this.containerEl.focus();
 				if (focusAfter) this.setFocus(focusAfter);
@@ -1193,8 +1200,12 @@ export class GridController implements CsvSource {
 			this.updateStatus();
 		}
 
-		editor.parentElement?.classList.remove("is-editing");
 		editor.remove();
+		cellEl?.classList.remove("is-editing");
+		if (!changed) {
+			const unchangedCell = this.cellByKey.get(`${origin.row}:${origin.col}`);
+			if (unchangedCell) this.renderCell(unchangedCell, oldValue);
+		}
 		if (reclaimFocus) this.containerEl.focus();
 		const widthChanged =
 			changed &&
@@ -1262,13 +1273,16 @@ export class GridController implements CsvSource {
 		const editor = this.editor;
 		if (!editor || this.combinedWrite) return;
 		const combined = !!this.combinedCellWriter;
+		const origin = this.editorOrigin;
+		const cellEl = editor.parentElement;
 		this.combinedCellWriter = undefined;
 		this.editor = null;
 		this.editorOrigin = null;
 		this.suggest?.close();
 		this.suggest = null;
-		editor.parentElement?.classList.remove("is-editing");
+		cellEl?.classList.remove("is-editing");
 		editor.remove();
+		if (origin && cellEl) this.renderCell(cellEl, this.table.rows[origin.row]?.[origin.col] ?? "");
 		if (combined) void this.host.onCombinedEditEnd?.(false);
 		// Same reason as commitEdit: Escape must not cost the grid its focus.
 		this.containerEl.focus();
