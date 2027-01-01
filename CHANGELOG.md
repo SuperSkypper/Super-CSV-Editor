@@ -1,3 +1,7 @@
+# Changelog - v0.0.18
+
+- Open the standard file menu when right-clicking a Reading cards card, so Delete, Rename, and the other file actions are available.
+
 # Changelog - v0.0.17
 
 - Stop a long cell value from spilling over the next columns after editing a cell.

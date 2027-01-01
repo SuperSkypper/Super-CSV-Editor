@@ -171,7 +171,10 @@ export function registerReadingCards(plugin: Plugin): void {
 				event.stopPropagation();
 				const menu = Menu.forEvent(event);
 				menu.setParentElement(card);
-				this.app.workspace.handleLinkContextMenu(menu, file.path, "");
+				// The same file menu Bases' own cards open (including Rename and
+				// Delete). handleLinkContextMenu is the link menu and Obsidian
+				// deliberately leaves "Delete" out of it for that source.
+				this.app.workspace.trigger("file-menu", menu, file, "bases-card");
 			};
 			const image = imageProperty ? linkText(frontmatter?.[imageProperty.slice(5)]) : "";
 			const link = linkProperty ? linkText(frontmatter?.[linkProperty.slice(5)]) : "";
